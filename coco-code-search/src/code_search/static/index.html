@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Coco Code Search</title>
+  <style>
+    :root { color-scheme: dark; --bg:#0d1118; --panel:#151c27; --line:#2b3748; --text:#e7edf5; --muted:#9aa9bc; --accent:#7dd3fc; --green:#86efac; --red:#fca5a5; }
+    * { box-sizing: border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+    header { padding:22px 5vw; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; gap:16px; align-items:center; }
+    .brand { font-size:21px; font-weight:750; letter-spacing:-.02em; }
+    .brand span { color:var(--accent); }
+    #store { color:var(--muted); font-size:13px; }
+    main { max-width:1180px; margin:0 auto; padding:24px 5vw 60px; }
+    .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:18px; margin-bottom:18px; }
+    .auth { display:flex; flex-wrap:wrap; gap:10px; align-items:end; }
+    label { display:block; color:var(--muted); font-size:13px; margin-bottom:6px; }
+    input, select, textarea, button { font:inherit; }
+    input, select, textarea { width:100%; background:#0d1118; color:var(--text); border:1px solid var(--line); border-radius:7px; padding:10px 11px; }
+    textarea { min-height:90px; resize:vertical; }
+    button { cursor:pointer; border:1px solid #38bdf8; background:#0ea5e9; color:#06131d; border-radius:7px; padding:10px 15px; font-weight:700; }
+    button.secondary { background:transparent; color:var(--accent); border-color:var(--line); }
+    button:disabled { opacity:.55; cursor:wait; }
+    .auth input { min-width:260px; flex:1; }
+    #authStatus, .status { color:var(--muted); font-size:13px; margin-top:10px; }
+    .status.error { color:var(--red); } .status.ok { color:var(--green); }
+    nav { display:flex; flex-wrap:wrap; gap:8px; margin:20px 0; }
+    nav button { background:transparent; color:var(--muted); border-color:var(--line); }
+    nav button.active { color:var(--accent); border-color:var(--accent); }
+    .tab { display:none; } .tab.active { display:block; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:14px; }
+    .wide { grid-column:1/-1; }
+    .actions { margin-top:16px; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    .hint { color:var(--muted); font-size:13px; margin:10px 0 0; }
+    .result { border-top:1px solid var(--line); padding:18px 0; }
+    .result h3 { margin:0 0 5px; font-size:16px; overflow-wrap:anywhere; }
+    .meta { color:var(--muted); font-size:12px; margin-bottom:10px; overflow-wrap:anywhere; }
+    .score { color:var(--accent); }
+    pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#0d1118; border:1px solid var(--line); border-radius:8px; padding:12px; max-height:330px; overflow:auto; font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; }
+    a { color:var(--accent); }
+    .sources { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+    .source { border:1px solid var(--line); border-radius:6px; padding:6px 9px; font-size:12px; color:var(--muted); }
+  </style>
+</head>
+<body>
+<header><div class="brand">Coco <span>Code Search</span></div><div id="store">connecting…</div></header>
+<main>
+  <section class="panel auth">
+    <div style="flex:1;min-width:260px"><label for="apiKey">API key (required for protected routes)</label><input id="apiKey" type="password" autocomplete="off" placeholder="Paste the API_KEY from .env"></div>
+    <button id="saveKey" class="secondary" type="button">Save for this tab</button>
+    <div id="authStatus" class="status"></div>
+  </section>
+  <nav>
+    <button class="active" data-tab="search">Semantic search</button>
+    <button data-tab="github">GitHub</button>
+    <button data-tab="aosp">AOSP</button>
+    <button data-tab="site">Website</button>
+    <button data-tab="arxiv">arXiv</button>
+  </nav>
+
+  <section id="tab-search" class="tab active">
+    <div class="panel">
+      <form id="searchForm">
+        <div class="grid">
+          <div class="wide"><label for="query">Search code, papers, symbols, files, or documentation</label><input id="query" required placeholder="e.g. Binder transaction or Android framework service"></div>
+          <div><label for="mode">Search mode</label><select id="mode"><option value="hybrid">Hybrid</option><option value="vector">Semantic vector</option><option value="keyword">Keyword</option></select></div>
+          <div><label for="limit">Results</label><input id="limit" type="number" min="1" max="100" value="10"></div>
+        </div>
+        <div class="actions"><button type="submit">Search</button><button id="refreshSources" class="secondary" type="button">Refresh sources</button></div>
+      </form>
+      <div id="searchStatus" class="status"></div>
+      <div id="sources" class="sources"></div>
+      <div id="results"></div>
+    </div>
+  </section>
+
+  <section id="tab-github" class="tab"><div class="panel"><h2>Ingest a GitHub repository</h2><p class="hint">Uses a shallow tarball, not a persistent clone. Set GITHUB_TOKEN in .env for private repositories.</p><form id="githubForm"><div class="grid"><div><label for="repo">Repository</label><input id="repo" required placeholder="owner/repository"></div><div><label for="ref">Branch, tag, or commit</label><input id="ref" value="main"></div></div><div class="actions"><button type="submit">Start ingestion</button></div></form><div id="githubStatus" class="status"></div></div></section>
+
+  <section id="tab-aosp" class="tab"><div class="panel"><h2>Ingest AOSP projects</h2><p class="hint">Partial clone, one project at a time. Full-manifest sync is disabled unless explicitly enabled and has sufficient disk space.</p><form id="aospForm"><div class="grid"><div><label for="branch">Manifest branch or tag</label><input id="branch" value="android-latest-release"></div><div><label for="manifest">Manifest URL</label><input id="manifest" value="https://android.googlesource.com/platform/manifest"></div><div class="wide"><label for="projects">Projects (comma-separated; leave empty only with full-sync enabled)</label><textarea id="projects">platform/frameworks/base,platform/frameworks/native,platform/system/core,platform/system/security</textarea></div><div><label style="display:flex;gap:8px;align-items:center;color:var(--text)"><input id="allowFull" type="checkbox" style="width:auto"> Allow full manifest (not recommended on a 200 GB VPS)</label></div></div><div class="actions"><button type="submit">Start AOSP ingestion</button></div></form><div id="aospStatus" class="status"></div></div></section>
+
+  <section id="tab-site" class="tab"><div class="panel"><h2>Ingest a public website</h2><p class="hint">Same-host crawling, robots.txt, public-address checks, and bounded pages.</p><form id="siteForm"><div class="grid"><div class="wide"><label for="siteUrl">Starting URL</label><input id="siteUrl" type="url" required placeholder="https://example.com/docs"></div><div><label for="maxPages">Maximum pages</label><input id="maxPages" type="number" min="1" max="1000" value="20"></div></div><div class="actions"><button type="submit">Start website ingestion</button></div></form><div id="siteStatus" class="status"></div></div></section>
+
+  <section id="tab-arxiv" class="tab"><div class="panel"><h2>Ingest arXiv papers</h2><p class="hint">Enter paper IDs/URLs or a keyword/arXiv query. Full PDF text is indexed when available; otherwise the abstract is used.</p><form id="arxivForm"><div class="grid"><div><label for="arxivMode">Input type</label><select id="arxivMode"><option value="ids">Paper IDs / URLs</option><option value="query">Keyword or arXiv query</option></select></div><div><label for="arxivMaxResults">Maximum query results</label><input id="arxivMaxResults" type="number" min="1" max="25" value="5"></div><div class="wide"><label for="arxivInput">arXiv input</label><input id="arxivInput" required placeholder="1706.03762, hep-th/9901001, or cat:cs.AI"></div><div><label style="display:flex;gap:8px;align-items:center;color:var(--text)"><input id="arxivPdf" type="checkbox" checked style="width:auto"> Include full PDF text (abstract fallback)</label></div></div><div class="actions"><button type="submit">Start arXiv ingestion</button></div></form><div id="arxivStatus" class="status"></div></div></section>
+</main>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const apiKey = () => $('apiKey').value.trim() || sessionStorage.getItem('coco-api-key') || '';
+  $('apiKey').value = sessionStorage.getItem('coco-api-key') || '';
+  $('saveKey').onclick = () => { sessionStorage.setItem('coco-api-key', apiKey()); $('authStatus').textContent = apiKey() ? 'Saved for this tab.' : 'Enter a key first.'; };
+  async function api(path, options = {}) {
+    const headers = Object.assign({'Accept':'application/json'}, options.headers || {});
+    if (apiKey()) headers['X-API-Key'] = apiKey();
+    const response = await fetch(path, Object.assign({}, options, {headers}));
+    if (!response.ok) { let detail = await response.text(); try { detail = JSON.parse(detail).detail || detail; } catch (_) {} throw new Error(detail || response.statusText); }
+    if (response.status === 204) return null;
+    return response.json();
+  }
+  function status(id, message, kind='') { $(id).className = 'status ' + kind; $(id).textContent = message; }
+  async function loadConfig() { try { const c = await api('/api/config'); $('store').textContent = c.vector_store + ' · ' + c.embedding_model; } catch (e) { $('store').textContent = 'API key required'; } }
+  async function loadSources() { try { const rows = await api('/api/sources'); $('sources').replaceChildren(); rows.forEach(row => { const el = document.createElement('span'); el.className='source'; el.textContent = row.name + ' · ' + row.status; $('sources').append(el); }); } catch (e) { status('searchStatus', e.message, 'error'); } }
+  function resultCard(row) {
+    const card = document.createElement('article'); card.className='result';
+    const title = document.createElement('h3'); title.textContent = row.title || row.path || 'Result'; card.append(title);
+    const meta = document.createElement('div'); meta.className='meta'; meta.textContent = (row.path || '') + ' · lines ' + (row.start_line || '?') + '–' + (row.end_line || '?') + ' · score ' + Number(row.score || 0).toFixed(3); card.append(meta);
+    if (row.metadata && row.metadata.url) { const link=document.createElement('a'); link.href=row.metadata.url; link.target='_blank'; link.rel='noopener'; link.textContent='Open original source'; card.append(link); }
+    const pre=document.createElement('pre'); pre.textContent=row.content || ''; card.append(pre); return card;
+  }
+  $('searchForm').onsubmit = async (event) => { event.preventDefault(); status('searchStatus','Searching…'); $('results').replaceChildren(); try { const params = new URLSearchParams({q:$('query').value, mode:$('mode').value, limit:$('limit').value}); const data=await api('/api/search?'+params); status('searchStatus', data.results.length + ' results', 'ok'); data.results.forEach(row=>$('results').append(resultCard(row))); } catch(e) { status('searchStatus',e.message,'error'); } };
+  $('refreshSources').onclick = loadSources;
+  document.querySelectorAll('nav button').forEach(button => button.onclick = () => { document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active',b===button)); document.querySelectorAll('.tab').forEach(tab=>tab.classList.toggle('active',tab.id==='tab-'+button.dataset.tab)); });
+  async function pollJob(job, statusId) { status(statusId,'Job '+job.job_id+' queued…'); for (let i=0;i<150;i++) { await new Promise(r=>setTimeout(r,2000)); const current=await api(job.status_url); if (current.status==='succeeded') { status(statusId,'Ingestion complete: '+JSON.stringify(current.stats),'ok'); loadSources(); return; } if (current.status==='failed') { status(statusId,'Ingestion failed: '+(current.error||'unknown error'),'error'); return; } } status(statusId,'Job is still running; check /api/jobs/'+job.job_id); }
+  function submitIngestion(form, path, body, statusId) { form.onsubmit=async(event)=>{event.preventDefault(); try { const job=await api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body())}); pollJob(job,statusId).catch(e=>status(statusId,e.message,'error')); } catch(e) { status(statusId,e.message,'error'); } }; }
+  submitIngestion($('githubForm'),'/api/ingest/github',()=>({repo:$('repo').value,ref:$('ref').value}),'githubStatus');
+  submitIngestion($('aospForm'),'/api/ingest/aosp',()=>({branch:$('branch').value,manifest_url:$('manifest').value,projects:$('projects').value.split(',').map(x=>x.trim()).filter(Boolean),allow_full:$('allowFull').checked}),'aospStatus');
+  submitIngestion($('siteForm'),'/api/ingest/site',()=>({url:$('siteUrl').value,max_pages:Number($('maxPages').value)}),'siteStatus');
+  submitIngestion($('arxivForm'),'/api/ingest/arxiv',()=>{
+    const byIds=$('arxivMode').value==='ids';
+    return {
+      paper_ids: byIds ? $('arxivInput').value.split(/[,\s]+/).map(x=>x.trim()).filter(Boolean) : null,
+      query: byIds ? null : $('arxivInput').value,
+      max_results: Number($('arxivMaxResults').value),
+      include_pdf: $('arxivPdf').checked
+    };
+  },'arxivStatus');
+  loadConfig(); loadSources();
+</script>
+</body>
+</html>
