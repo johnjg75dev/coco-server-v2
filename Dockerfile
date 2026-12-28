@@ -7,10 +7,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# repo is Debian's Android Repo launcher; git is required by Repo itself.
+# Install Google's Android Repo launcher because Debian does not package it.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git repo ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends ca-certificates curl git gnupg \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL https://raw.githubusercontent.com/GerritCodeReview/git-repo/c3060840ef53b2eedffe54efaf1861e83e62bea0/repo -o /usr/local/bin/repo \
+    && chmod 0755 /usr/local/bin/repo
 
 WORKDIR /app
 COPY code-search/ ./
