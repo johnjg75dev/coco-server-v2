@@ -35,7 +35,7 @@ class Settings:
     api_key: str = ""
     # Public path prefix when the app is served behind a reverse proxy under
     # a sub-path (e.g. "/code-search"). Empty when served at the domain root
-    # or on its own subdomain. See deploy/Caddyfile.
+    # or on its own subdomain.
     root_path: str = ""
     voyage_api_key: str = ""
     voyage_base_url: str = "https://api.voyageai.com/v1"

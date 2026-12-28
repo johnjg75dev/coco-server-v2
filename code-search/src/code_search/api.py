@@ -175,7 +175,7 @@ async def lifespan(app: FastAPI):
 
 # ROOT_PATH is applied by the code_search.server entrypoint through Uvicorn.
 # FastAPI routes stay unprefixed because the reverse proxy strips the public
-# prefix before forwarding requests. See deploy/Caddyfile.
+# prefix before forwarding requests.
 app = FastAPI(
     title="Coco Code Search",
     version="0.1.0",

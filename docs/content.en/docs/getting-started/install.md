@@ -11,11 +11,11 @@ asciinema: true
 
 ## Unified Compose deployment
 
-For a VPS running both Coco Server and the code-search feature, use the `docker-compose.yml` and `.env.example` at the repository root. The root stack starts Coco Server, code-search, Postgres/pgvector, and Caddy, with these public routes:
+For a VPS running both Coco Server and the code-search feature, use the `docker-compose.yml` and `.env.example` at the repository root. The root stack starts Coco Server, code-search, and Postgres/pgvector without a bundled reverse proxy. When using Coolify with Traefik, configure these services under **Domains**:
 
-- `/` — Coco Server web UI
-- `/code-search/` — code-search UI and API
-- `/coco-api/` — Coco Server API listener
+- Coco web UI: service `coco`, internal port `9000`
+- Coco API: service `coco`, internal port `2900`
+- Code-search: service `code-search`, internal port `8000`
 
 See the [root deployment guide](../../../../README.md#docker-deployment-on-a-vps) for DNS, secrets, startup commands, and persistent volumes. The standalone instructions below remain available when you only need Coco Server or only need code-search.
 

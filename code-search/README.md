@@ -64,13 +64,13 @@ docker compose up -d --build
 docker compose logs -f app
 ```
 
-The app initializes the schema and vector collection at startup. PostgreSQL and Qdrant are not published to host ports; only the app port (`8000`) is published. Put the app behind HTTPS and authentication/a reverse proxy before exposing it beyond your trusted network.
+The app initializes the schema and vector collection at startup. PostgreSQL and Qdrant are not published to host ports. The app listens on internal port `8000`; it is not published directly to a host port.
 
-Open `http://<vps-address>:8000/`, paste the same `API_KEY` into the UI, and use the ingestion tabs. The UI stores the key only in `sessionStorage` for the current tab.
+When deploying through **Coolify**, add the public domain under **Domains**, select the `app` service, and use internal port `8000`. Coolify configures Traefik routing and HTTPS; no additional Nginx or Caddy reverse-proxy service is needed. Open the configured domain, paste the same `API_KEY` into the UI, and use the ingestion tabs. The UI stores the key only in `sessionStorage` for the current tab.
 
 ### Unified repository deployment
 
-From the **repository root**, use the root `.env.example` and `docker-compose.yml` instead. This starts Coco Server, code-search, Postgres, and Caddy together:
+From the **repository root**, use the root `.env.example` and `docker-compose.yml` instead. This starts Coco Server, code-search, and Postgres together, with optional Qdrant support and no bundled reverse proxy:
 
 ```bash
 cp .env.example .env
@@ -78,13 +78,13 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-The supplied Caddy configuration serves:
+When using **Coolify with Traefik**, configure these services under **Domains**:
 
-- Coco Server at `https://find.alphabitlabs.com/`
-- Code-search at `https://find.alphabitlabs.com/code-search/`
-- Coco's API listener at `https://find.alphabitlabs.com/coco-api/`
+- Coco web UI: service `coco`, internal port `9000`
+- Coco API: service `coco`, internal port `2900`
+- Code-search: service `code-search`, internal port `8000`
 
-The unified deployment sets `ROOT_PATH=/code-search` in the code-search container. The proxy strips that prefix before forwarding requests, while the UI uses relative API URLs so browser requests continue to work. If you change the public prefix, update both `deploy/Caddyfile` and the container setting. Standalone deployments can leave `ROOT_PATH` empty.
+For example, use `find.alphabitlabs.com` for Coco, `api.find.alphabitlabs.com` for its API, and `code.find.alphabitlabs.com` for code-search, or choose your own DNS names. The unified deployment leaves `CODE_SEARCH_ROOT_PATH` empty by default so code-search works at the root of a dedicated subdomain. If you use a `/code-search` path instead, set `CODE_SEARCH_ROOT_PATH=/code-search` and configure Traefik to strip that prefix before forwarding.
 
 From the repository root, use the service name `code-search` for CLI commands, for example:
 
@@ -163,7 +163,7 @@ curl -sS -H "X-API-Key: $API_KEY" \
   --get --data-urlencode "q=Android Binder transaction" \
   --data-urlencode "mode=hybrid" \
   --data-urlencode "limit=10" \
-  http://127.0.0.1:8000/api/search
+  https://<your-domain>/api/search
 ```
 
 Or use the CLI:
