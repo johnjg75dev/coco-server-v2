@@ -1,0 +1,6 @@
+# A small, disk-safe first AOSP target. Project names are resolved against the
+# selected manifest; paths are accepted too. Add or remove projects as needed.
+platform/frameworks/base
+platform/frameworks/native
+platform/system/core
+platform/system/security

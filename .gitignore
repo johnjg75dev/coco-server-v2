@@ -45,3 +45,18 @@ docs/.hugo_build.lock
 
 CLAUDE.md
 AGENTS.md
+
+# Local Docker Compose secrets (examples remain tracked)
+/.env
+/.env.*
+!/.env.example
+/code-search/.env
+/code-search/.env.*
+!/code-search/.env.example
+
+# Python test/build artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv/

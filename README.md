@@ -18,6 +18,62 @@ Coco AI is designed for extensibility.
 
 ![Coco Server Architecture](https://docs.infinilabs.com/coco-server/main/img/coco-server-architecture.png)
 
+## Docker deployment on a VPS
+
+The repository root now includes a Compose stack for the existing Coco Server and the new **code-search** service. Coco Server keeps its Go/Easysearch runtime; code-search is built from `code-search/` and uses Postgres with pgvector (Qdrant is optional). Caddy provides HTTPS and routes both applications on one origin.
+
+The Compose file uses the Coco all-in-one image documented in [the installation guide](docs/content.en/docs/getting-started/install.md), so Coco and Easysearch remain compatible. Set `COCO_IMAGE` in `.env` to use your own Coco image if you build Coco separately. The code-search image is built from this repository by the root `Dockerfile`.
+
+### 1. DNS and secrets
+
+Point the DNS A/AAAA records for `find.alphabitlabs.com` (or your chosen `DOMAIN`) at the VPS and allow inbound ports 80 and 443. Then create the local secrets file:
+
+```bash
+cp .env.example .env
+# Edit .env: replace POSTGRES_PASSWORD, API_KEY, and VOYAGE_API_KEY.
+# Use URL-safe characters in POSTGRES_PASSWORD because it is used in DATABASE_URL.
+```
+
+Do not commit `.env`. If you leave `EASYSEARCH_INITIAL_ADMIN_PASSWORD` empty, retrieve Coco's generated initial admin password from the Coco container logs.
+
+### 2. Start the stack
+
+```bash
+docker compose up -d --build
+docker compose ps
+docker compose logs -f coco code-search caddy
+```
+
+Caddy publishes only ports 80 and 443. Coco (9000/2900), code-search (8000), Postgres, and Qdrant remain on the private Compose network.
+
+| Public URL | Upstream |
+| --- | --- |
+| `https://find.alphabitlabs.com/` | Coco web UI on port 9000 |
+| `https://find.alphabitlabs.com/code-search/` | Code-search UI and API on port 8000 |
+| `https://find.alphabitlabs.com/coco-api/health` | Coco API listener on port 2900 |
+
+Open the code-search URL and enter the same `API_KEY` from `.env`. Its browser UI stores that key only in `sessionStorage` for the current tab. The code-search service does **not** automatically write to Coco Server's internal datastores; the two search systems remain separate.
+
+For the optional Qdrant vector store, set `VECTOR_STORE=qdrant` and start the profile:
+
+```bash
+docker compose --profile qdrant up -d --build
+```
+
+Persistent data is stored in the `coco_data`, `coco_config`, `coco_logs`, `postgres_data`, `code_search_data`, and Caddy volumes. Back up the Postgres and Coco data volumes before reindexing or upgrading.
+
+### Standalone code-search
+
+The service can still be run on its own from its directory:
+
+```bash
+cd code-search
+cp .env.example .env
+docker compose up -d --build
+```
+
+That standalone deployment publishes port 8000 for local use; put it behind HTTPS before exposing it publicly.
+
 ### Management Console
 
 Coco AI is designed for ease of use.

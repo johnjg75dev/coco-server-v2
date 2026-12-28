@@ -1,0 +1,115 @@
+name: coco
+
+services:
+  # Coco Server and its Easysearch runtime stay together in the image already
+  # documented by this repository. Set COCO_IMAGE to use a different Coco build.
+  coco:
+    image: ${COCO_IMAGE:-infinilabs/coco:0.9.0}
+    restart: unless-stopped
+    environment:
+      EASYSEARCH_INITIAL_ADMIN_PASSWORD: ${EASYSEARCH_INITIAL_ADMIN_PASSWORD:-}
+      WEB_BINDING: 0.0.0.0:9000
+      API_BINDING: 0.0.0.0:2900
+    volumes:
+      - coco_data:/app/easysearch/data
+      - coco_config:/app/easysearch/config
+      - coco_logs:/app/easysearch/logs
+    # If your Docker host requires the capabilities mentioned in the Coco
+    # installation guide, add them here or in a local Compose override:
+    # cap_add: [SYS_PTRACE, SYS_NICE]
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-code_search}
+      POSTGRES_USER: ${POSTGRES_USER:-code_search}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Optional alternative vector store. Postgres remains the metadata and
+  # keyword system of record. Start with: docker compose --profile qdrant up -d
+  qdrant:
+    image: qdrant/qdrant:v1.12.1
+    profiles: ["qdrant"]
+    restart: unless-stopped
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+  code-search:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-code_search}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-code_search}
+      API_KEY: ${API_KEY:?Set API_KEY in .env}
+      VOYAGE_API_KEY: ${VOYAGE_API_KEY:?Set VOYAGE_API_KEY in .env}
+      VOYAGE_BASE_URL: ${VOYAGE_BASE_URL:-https://api.voyageai.com/v1}
+      ROOT_PATH: /code-search
+      VECTOR_STORE: ${VECTOR_STORE:-pgvector}
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-code_chunks}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-512}
+      VOYAGE_MODEL: ${VOYAGE_MODEL:-voyage-3.5}
+      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-16}
+      SOURCE_ROOT: ${SOURCE_ROOT:-/data/sources}
+      CLEANUP_SOURCE: ${CLEANUP_SOURCE:-true}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      AOSP_MANIFEST_URL: ${AOSP_MANIFEST_URL:-https://android.googlesource.com/platform/manifest}
+      AOSP_BRANCH: ${AOSP_BRANCH:-android-latest-release}
+      AOSP_PROJECTS: ${AOSP_PROJECTS:-platform/frameworks/base,platform/frameworks/native,platform/system/core,platform/system/security}
+      AOSP_SYNC_JOBS: ${AOSP_SYNC_JOBS:-2}
+      AOSP_MIN_FREE_GB: ${AOSP_MIN_FREE_GB:-30}
+      AOSP_ALLOW_FULL_SYNC: ${AOSP_ALLOW_FULL_SYNC:-false}
+      WEB_CRAWL_MAX_PAGES: ${WEB_CRAWL_MAX_PAGES:-20}
+      WEB_CRAWL_DELAY: ${WEB_CRAWL_DELAY:-0.5}
+      WEB_CRAWL_TIMEOUT: ${WEB_CRAWL_TIMEOUT:-15}
+      ARXIV_MAX_RESULTS: ${ARXIV_MAX_RESULTS:-5}
+      ARXIV_MAX_PDF_MB: ${ARXIV_MAX_PDF_MB:-40}
+      ARXIV_MAX_PAGES: ${ARXIV_MAX_PAGES:-200}
+      ARXIV_DELAY: ${ARXIV_DELAY:-3.0}
+      ARXIV_TIMEOUT: ${ARXIV_TIMEOUT:-30}
+      GIT_TERMINAL_PROMPT: "0"
+    volumes:
+      - code_search_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Port 8000 is intentionally not published; Caddy is the only public entry.
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:-find.alphabitlabs.com}
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - coco
+      - code-search
+
+volumes:
+  coco_data:
+  coco_config:
+  coco_logs:
+  postgres_data:
+  qdrant_data:
+  code_search_data:
+  caddy_data:
+  caddy_config:
