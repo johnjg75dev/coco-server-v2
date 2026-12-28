@@ -65,8 +65,11 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    ports:
-      - "8000:8000"
+    # Coolify/Traefik routes to this internal port through the Domains
+    # settings. Do not publish a host port: it would bypass domain-based
+    # proxy routing and could expose the application directly.
+    expose:
+      - "8000"
     restart: unless-stopped
 
 volumes:

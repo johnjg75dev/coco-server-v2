@@ -20,13 +20,13 @@ Coco AI is designed for extensibility.
 
 ## Docker deployment on a VPS
 
-The repository root now includes a Compose stack for the existing Coco Server and the new **code-search** service. Coco Server keeps its Go/Easysearch runtime; code-search is built from `code-search/` and uses Postgres with pgvector (Qdrant is optional). Caddy provides HTTPS and routes both applications on one origin.
+The repository root includes a Compose stack for the existing Coco Server and the new **code-search** service. Coco Server keeps its Go/Easysearch runtime; code-search is built from `code-search/` and uses Postgres with pgvector (Qdrant is optional). No additional Nginx or Caddy reverse proxy is required when using Coolify with Traefik.
 
 The Compose file uses the Coco all-in-one image documented in [the installation guide](docs/content.en/docs/getting-started/install.md), so Coco and Easysearch remain compatible. Set `COCO_IMAGE` in `.env` to use your own Coco image if you build Coco separately. The code-search image is built from this repository by the root `Dockerfile`.
 
 ### 1. DNS and secrets
 
-Point the DNS A/AAAA records for `find.alphabitlabs.com` (or your chosen `DOMAIN`) at the VPS and allow inbound ports 80 and 443. Then create the local secrets file:
+Point the DNS A/AAAA records for your public hostnames at the VPS and allow inbound ports 80 and 443 for Traefik. Then create the local secrets file:
 
 ```bash
 cp .env.example .env
@@ -41,16 +41,20 @@ Do not commit `.env`. If you leave `EASYSEARCH_INITIAL_ADMIN_PASSWORD` empty, re
 ```bash
 docker compose up -d --build
 docker compose ps
-docker compose logs -f coco code-search caddy
+docker compose logs -f coco code-search
 ```
 
-Caddy publishes only ports 80 and 443. Coco (9000/2900), code-search (8000), Postgres, and Qdrant remain on the private Compose network.
+This Compose file does not publish host ports. Coco listens on internal ports `9000` (web) and `2900` (API), and code-search listens on internal port `8000`. Postgres and Qdrant remain private.
 
-| Public URL | Upstream |
-| --- | --- |
-| `https://find.alphabitlabs.com/` | Coco web UI on port 9000 |
-| `https://find.alphabitlabs.com/code-search/` | Code-search UI and API on port 8000 |
-| `https://find.alphabitlabs.com/coco-api/health` | Coco API listener on port 2900 |
+In **Coolify → Domains**, add the public services and select the corresponding Compose service and internal port:
+
+| Public service | Compose service | Internal port | Example hostname |
+| --- | --- | --- | --- |
+| Coco web UI | `coco` | `9000` | `https://find.alphabitlabs.com/` |
+| Coco API | `coco` | `2900` | `https://api.find.alphabitlabs.com/` |
+| Code search | `code-search` | `8000` | `https://code.find.alphabitlabs.com/` |
+
+Use your own DNS hostnames. Code-search uses an empty `ROOT_PATH` by default so it works at the root of a dedicated subdomain. If you instead want it under `/code-search` on the main domain, set `CODE_SEARCH_ROOT_PATH=/code-search` and configure Traefik to strip that prefix before forwarding.
 
 Open the code-search URL and enter the same `API_KEY` from `.env`. Its browser UI stores that key only in `sessionStorage` for the current tab. The code-search service does **not** automatically write to Coco Server's internal datastores; the two search systems remain separate.
 
@@ -60,7 +64,7 @@ For the optional Qdrant vector store, set `VECTOR_STORE=qdrant` and start the pr
 docker compose --profile qdrant up -d --build
 ```
 
-Persistent data is stored in the `coco_data`, `coco_config`, `coco_logs`, `postgres_data`, `code_search_data`, and Caddy volumes. Back up the Postgres and Coco data volumes before reindexing or upgrading.
+Persistent data is stored in the `coco_data`, `coco_config`, `coco_logs`, `postgres_data`, and `code_search_data` volumes. Back up the Postgres and Coco data volumes before reindexing or upgrading.
 
 ### Standalone code-search
 
@@ -72,7 +76,7 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-That standalone deployment publishes port 8000 for local use; put it behind HTTPS before exposing it publicly.
+The standalone deployment also uses internal port `8000` without publishing a host port. Use Coolify's Domains settings or your existing Traefik configuration to route to the `app` service on port `8000`.
 
 ### Management Console
 
