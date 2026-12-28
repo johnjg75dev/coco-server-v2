@@ -147,6 +147,11 @@ def authorize(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
+def _status_url(request: Request, job_id: str) -> str:
+    root_path = getattr(request.app.state.settings, "root_path", "") or ""
+    return f"{root_path}/api/jobs/{job_id}"
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = load_settings()
@@ -168,7 +173,14 @@ async def lifespan(app: FastAPI):
         search.close()
 
 
-app = FastAPI(title="Coco Code Search", version="0.1.0", lifespan=lifespan)
+# ROOT_PATH is applied by the code_search.server entrypoint through Uvicorn.
+# FastAPI routes stay unprefixed because the reverse proxy strips the public
+# prefix before forwarding requests. See deploy/Caddyfile.
+app = FastAPI(
+    title="Coco Code Search",
+    version="0.1.0",
+    lifespan=lifespan,
+)
 
 
 @app.get("/health")
@@ -198,25 +210,25 @@ def index():
 @app.post("/api/ingest/github", status_code=202, dependencies=[Depends(authorize)])
 def ingest_github(request: Request, body: GithubIngestRequest):
     job_id = request.app.state.job_runner.submit("github", body.model_dump())
-    return {"job_id": job_id, "status_url": f"/api/jobs/{job_id}"}
+    return {"job_id": job_id, "status_url": _status_url(request, job_id)}
 
 
 @app.post("/api/ingest/aosp", status_code=202, dependencies=[Depends(authorize)])
 def ingest_aosp(request: Request, body: AOSPIngestRequest):
     job_id = request.app.state.job_runner.submit("aosp", body.model_dump())
-    return {"job_id": job_id, "status_url": f"/api/jobs/{job_id}"}
+    return {"job_id": job_id, "status_url": _status_url(request, job_id)}
 
 
 @app.post("/api/ingest/site", status_code=202, dependencies=[Depends(authorize)])
 def ingest_site(request: Request, body: SiteIngestRequest):
     job_id = request.app.state.job_runner.submit("website", body.model_dump())
-    return {"job_id": job_id, "status_url": f"/api/jobs/{job_id}"}
+    return {"job_id": job_id, "status_url": _status_url(request, job_id)}
 
 
 @app.post("/api/ingest/arxiv", status_code=202, dependencies=[Depends(authorize)])
 def ingest_arxiv(request: Request, body: ArxivIngestRequest):
     job_id = request.app.state.job_runner.submit("arxiv", body.model_dump())
-    return {"job_id": job_id, "status_url": f"/api/jobs/{job_id}"}
+    return {"job_id": job_id, "status_url": _status_url(request, job_id)}
 
 
 @app.get("/api/jobs/{job_id}", dependencies=[Depends(authorize)])

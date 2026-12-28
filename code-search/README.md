@@ -55,7 +55,7 @@ Therefore:
 Requirements: Docker Engine with Compose v2, a Voyage API key, and enough disk for the selected sources.
 
 ```bash
-cd coco-code-search
+cd code-search
 cp .env.example .env
 # Edit .env: replace POSTGRES_PASSWORD, API_KEY, and VOYAGE_API_KEY.
 # Use URL-safe characters in POSTGRES_PASSWORD because it is placed in DATABASE_URL.
@@ -67,6 +67,31 @@ docker compose logs -f app
 The app initializes the schema and vector collection at startup. PostgreSQL and Qdrant are not published to host ports; only the app port (`8000`) is published. Put the app behind HTTPS and authentication/a reverse proxy before exposing it beyond your trusted network.
 
 Open `http://<vps-address>:8000/`, paste the same `API_KEY` into the UI, and use the ingestion tabs. The UI stores the key only in `sessionStorage` for the current tab.
+
+### Unified repository deployment
+
+From the **repository root**, use the root `.env.example` and `docker-compose.yml` instead. This starts Coco Server, code-search, Postgres, and Caddy together:
+
+```bash
+cp .env.example .env
+# Edit the root .env secrets, then:
+docker compose up -d --build
+```
+
+The supplied Caddy configuration serves:
+
+- Coco Server at `https://find.alphabitlabs.com/`
+- Code-search at `https://find.alphabitlabs.com/code-search/`
+- Coco's API listener at `https://find.alphabitlabs.com/coco-api/`
+
+The unified deployment sets `ROOT_PATH=/code-search` in the code-search container. The proxy strips that prefix before forwarding requests, while the UI uses relative API URLs so browser requests continue to work. If you change the public prefix, update both `deploy/Caddyfile` and the container setting. Standalone deployments can leave `ROOT_PATH` empty.
+
+From the repository root, use the service name `code-search` for CLI commands, for example:
+
+```bash
+docker compose exec code-search code-search init-db
+docker compose exec code-search code-search ingest-github --repo your-org/your-repo --ref main
+```
 
 ### Initialize or inspect from the CLI
 
@@ -168,7 +193,7 @@ To return to pgvector, set `VECTOR_STORE=pgvector`, recreate the app without the
 
 ## HTTP API
 
-All `/api/*` routes except health require `X-API-Key: <API_KEY>` or `Authorization: Bearer <API_KEY>`.
+All `/api/*` routes except health require `X-API-Key: <API_KEY>` or `Authorization: Bearer <API_KEY>`. In the unified VPS deployment, prefix these routes with `/code-search` (for example, `/code-search/api/search` and `/code-search/health`); standalone deployments use the paths below directly.
 
 - `GET /health`
 - `GET /api/config`
@@ -215,6 +240,7 @@ The tests cover chunking, file discovery, manifest resolution, embedding respons
 ```text
 src/code_search/
   api.py              FastAPI app and background jobs
+  server.py           ASGI entrypoint with reverse-proxy root-path support
   cli.py              command-line entry point
   chunking.py         bounded code/text chunking and file discovery
   database.py         Postgres schema and queries
@@ -227,5 +253,5 @@ src/code_search/
   sources/arxiv.py    arXiv Atom API, bounded PDF download, and text extraction
   static/index.html   same-origin browser UI
 config/aosp-projects.txt
-generated Docker/Compose configuration and .env.example
+Dockerfile, docker-compose.yml, and .env.example (standalone); the repository root also provides the unified Docker/Compose deployment.
 ```

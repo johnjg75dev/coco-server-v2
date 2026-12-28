@@ -84,6 +84,8 @@
   <section id="tab-arxiv" class="tab"><div class="panel"><h2>Ingest arXiv papers</h2><p class="hint">Enter paper IDs/URLs or a keyword/arXiv query. Full PDF text is indexed when available; otherwise the abstract is used.</p><form id="arxivForm"><div class="grid"><div><label for="arxivMode">Input type</label><select id="arxivMode"><option value="ids">Paper IDs / URLs</option><option value="query">Keyword or arXiv query</option></select></div><div><label for="arxivMaxResults">Maximum query results</label><input id="arxivMaxResults" type="number" min="1" max="25" value="5"></div><div class="wide"><label for="arxivInput">arXiv input</label><input id="arxivInput" required placeholder="1706.03762, hep-th/9901001, or cat:cs.AI"></div><div><label style="display:flex;gap:8px;align-items:center;color:var(--text)"><input id="arxivPdf" type="checkbox" checked style="width:auto"> Include full PDF text (abstract fallback)</label></div></div><div class="actions"><button type="submit">Start arXiv ingestion</button></div></form><div id="arxivStatus" class="status"></div></div></section>
 </main>
 <script>
+  // API paths are relative (no leading slash) so the UI works both at the
+  // domain root and under a reverse-proxy sub-path such as /code-search.
   const $ = (id) => document.getElementById(id);
   const apiKey = () => $('apiKey').value.trim() || sessionStorage.getItem('coco-api-key') || '';
   $('apiKey').value = sessionStorage.getItem('coco-api-key') || '';
@@ -97,8 +99,8 @@
     return response.json();
   }
   function status(id, message, kind='') { $(id).className = 'status ' + kind; $(id).textContent = message; }
-  async function loadConfig() { try { const c = await api('/api/config'); $('store').textContent = c.vector_store + ' · ' + c.embedding_model; } catch (e) { $('store').textContent = 'API key required'; } }
-  async function loadSources() { try { const rows = await api('/api/sources'); $('sources').replaceChildren(); rows.forEach(row => { const el = document.createElement('span'); el.className='source'; el.textContent = row.name + ' · ' + row.status; $('sources').append(el); }); } catch (e) { status('searchStatus', e.message, 'error'); } }
+  async function loadConfig() { try { const c = await api('api/config'); $('store').textContent = c.vector_store + ' · ' + c.embedding_model; } catch (e) { $('store').textContent = 'API key required'; } }
+  async function loadSources() { try { const rows = await api('api/sources'); $('sources').replaceChildren(); rows.forEach(row => { const el = document.createElement('span'); el.className='source'; el.textContent = row.name + ' · ' + row.status; $('sources').append(el); }); } catch (e) { status('searchStatus', e.message, 'error'); } }
   function resultCard(row) {
     const card = document.createElement('article'); card.className='result';
     const title = document.createElement('h3'); title.textContent = row.title || row.path || 'Result'; card.append(title);
@@ -106,15 +108,15 @@
     if (row.metadata && row.metadata.url) { const link=document.createElement('a'); link.href=row.metadata.url; link.target='_blank'; link.rel='noopener'; link.textContent='Open original source'; card.append(link); }
     const pre=document.createElement('pre'); pre.textContent=row.content || ''; card.append(pre); return card;
   }
-  $('searchForm').onsubmit = async (event) => { event.preventDefault(); status('searchStatus','Searching…'); $('results').replaceChildren(); try { const params = new URLSearchParams({q:$('query').value, mode:$('mode').value, limit:$('limit').value}); const data=await api('/api/search?'+params); status('searchStatus', data.results.length + ' results', 'ok'); data.results.forEach(row=>$('results').append(resultCard(row))); } catch(e) { status('searchStatus',e.message,'error'); } };
+  $('searchForm').onsubmit = async (event) => { event.preventDefault(); status('searchStatus','Searching…'); $('results').replaceChildren(); try { const params = new URLSearchParams({q:$('query').value, mode:$('mode').value, limit:$('limit').value}); const data=await api('api/search?'+params); status('searchStatus', data.results.length + ' results', 'ok'); data.results.forEach(row=>$('results').append(resultCard(row))); } catch(e) { status('searchStatus',e.message,'error'); } };
   $('refreshSources').onclick = loadSources;
   document.querySelectorAll('nav button').forEach(button => button.onclick = () => { document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active',b===button)); document.querySelectorAll('.tab').forEach(tab=>tab.classList.toggle('active',tab.id==='tab-'+button.dataset.tab)); });
-  async function pollJob(job, statusId) { status(statusId,'Job '+job.job_id+' queued…'); for (let i=0;i<150;i++) { await new Promise(r=>setTimeout(r,2000)); const current=await api(job.status_url); if (current.status==='succeeded') { status(statusId,'Ingestion complete: '+JSON.stringify(current.stats),'ok'); loadSources(); return; } if (current.status==='failed') { status(statusId,'Ingestion failed: '+(current.error||'unknown error'),'error'); return; } } status(statusId,'Job is still running; check /api/jobs/'+job.job_id); }
+  async function pollJob(job, statusId) { status(statusId,'Job '+job.job_id+' queued…'); for (let i=0;i<150;i++) { await new Promise(r=>setTimeout(r,2000)); const current=await api(job.status_url); if (current.status==='succeeded') { status(statusId,'Ingestion complete: '+JSON.stringify(current.stats),'ok'); loadSources(); return; } if (current.status==='failed') { status(statusId,'Ingestion failed: '+(current.error||'unknown error'),'error'); return; } } status(statusId,'Job is still running; poll '+job.status_url); }
   function submitIngestion(form, path, body, statusId) { form.onsubmit=async(event)=>{event.preventDefault(); try { const job=await api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body())}); pollJob(job,statusId).catch(e=>status(statusId,e.message,'error')); } catch(e) { status(statusId,e.message,'error'); } }; }
-  submitIngestion($('githubForm'),'/api/ingest/github',()=>({repo:$('repo').value,ref:$('ref').value}),'githubStatus');
-  submitIngestion($('aospForm'),'/api/ingest/aosp',()=>({branch:$('branch').value,manifest_url:$('manifest').value,projects:$('projects').value.split(',').map(x=>x.trim()).filter(Boolean),allow_full:$('allowFull').checked}),'aospStatus');
-  submitIngestion($('siteForm'),'/api/ingest/site',()=>({url:$('siteUrl').value,max_pages:Number($('maxPages').value)}),'siteStatus');
-  submitIngestion($('arxivForm'),'/api/ingest/arxiv',()=>{
+  submitIngestion($('githubForm'),'api/ingest/github',()=>({repo:$('repo').value,ref:$('ref').value}),'githubStatus');
+  submitIngestion($('aospForm'),'api/ingest/aosp',()=>({branch:$('branch').value,manifest_url:$('manifest').value,projects:$('projects').value.split(',').map(x=>x.trim()).filter(Boolean),allow_full:$('allowFull').checked}),'aospStatus');
+  submitIngestion($('siteForm'),'api/ingest/site',()=>({url:$('siteUrl').value,max_pages:Number($('maxPages').value)}),'siteStatus');
+  submitIngestion($('arxivForm'),'api/ingest/arxiv',()=>{
     const byIds=$('arxivMode').value==='ids';
     return {
       paper_ids: byIds ? $('arxivInput').value.split(/[,\s]+/).map(x=>x.trim()).filter(Boolean) : null,

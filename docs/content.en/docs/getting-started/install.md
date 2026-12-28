@@ -9,6 +9,16 @@ asciinema: true
 - Run Coco Server with Docker
 - Manual install Coco Server
 
+## Unified Compose deployment
+
+For a VPS running both Coco Server and the code-search feature, use the `docker-compose.yml` and `.env.example` at the repository root. The root stack starts Coco Server, code-search, Postgres/pgvector, and Caddy, with these public routes:
+
+- `/` — Coco Server web UI
+- `/code-search/` — code-search UI and API
+- `/coco-api/` — Coco Server API listener
+
+See the [root deployment guide](../../../../README.md#docker-deployment-on-a-vps) for DNS, secrets, startup commands, and persistent volumes. The standalone instructions below remain available when you only need Coco Server or only need code-search.
+
 
 ## 1. Quick Start (Recommended for Most Users)
 

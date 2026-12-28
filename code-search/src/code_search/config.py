@@ -33,6 +33,10 @@ def _as_float(value: str | float | None, default: float) -> float:
 class Settings:
     database_url: str = ""
     api_key: str = ""
+    # Public path prefix when the app is served behind a reverse proxy under
+    # a sub-path (e.g. "/code-search"). Empty when served at the domain root
+    # or on its own subdomain. See deploy/Caddyfile.
+    root_path: str = ""
     voyage_api_key: str = ""
     voyage_base_url: str = "https://api.voyageai.com/v1"
     voyage_model: str = "voyage-3.5"
@@ -68,6 +72,15 @@ class Settings:
         return self.embedding_dim in {256, 512, 1024, 2048}
 
 
+def _as_root_path(value: str | None) -> str:
+    raw = (value or "").strip()
+    if not raw or raw == "/":
+        return ""
+    if not raw.startswith("/"):
+        raw = "/" + raw
+    return raw.rstrip("/")
+
+
 def load_settings() -> Settings:
     raw_projects = os.getenv("AOSP_PROJECTS", ",".join(DEFAULT_AOSP_PROJECTS))
     projects = tuple(
@@ -78,6 +91,7 @@ def load_settings() -> Settings:
     settings = Settings(
         database_url=os.getenv("DATABASE_URL", ""),
         api_key=os.getenv("API_KEY", ""),
+        root_path=_as_root_path(os.getenv("ROOT_PATH", "")),
         voyage_api_key=os.getenv("VOYAGE_API_KEY", ""),
         voyage_base_url=os.getenv("VOYAGE_BASE_URL", "https://api.voyageai.com/v1").rstrip("/"),
         voyage_model=os.getenv("VOYAGE_MODEL", "voyage-3.5"),
