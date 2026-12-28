@@ -4,7 +4,7 @@ services:
   # Coco Server and its Easysearch runtime stay together in the image already
   # documented by this repository. Set COCO_IMAGE to use a different Coco build.
   coco:
-    image: ${COCO_IMAGE:-infinilabs/coco:0.9.0}
+    image: ${COCO_IMAGE:-infinilabs/coco:0.11.0}
     restart: unless-stopped
     environment:
       EASYSEARCH_INITIAL_ADMIN_PASSWORD: ${EASYSEARCH_INITIAL_ADMIN_PASSWORD:-}
@@ -23,7 +23,7 @@ services:
     # cap_add: [SYS_PTRACE, SYS_NICE]
 
   postgres:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:1.0.0-pg16
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-code_search}
@@ -41,7 +41,7 @@ services:
   # Optional alternative vector store. Postgres remains the metadata and
   # keyword system of record. Start with: docker compose --profile qdrant up -d
   qdrant:
-    image: qdrant/qdrant:v1.12.1
+    image: qdrant/qdrant:latest
     profiles: ["qdrant"]
     restart: unless-stopped
     environment:
