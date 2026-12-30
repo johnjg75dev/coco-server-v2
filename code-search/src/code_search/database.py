@@ -31,10 +31,11 @@ class Database:
         self.create_hnsw = create_hnsw
 
     @contextmanager
-    def connection(self):
+    def connection(self, *, register_pgvector: bool = True):
         conn = psycopg.connect(self.dsn, row_factory=dict_row)
-        register_vector(conn)
         try:
+            if register_pgvector:
+                register_vector(conn)
             yield conn
             conn.commit()
         except Exception:
@@ -46,7 +47,6 @@ class Database:
     def init(self) -> None:
         dim = self.embedding_dim
         statements = [
-            "CREATE EXTENSION IF NOT EXISTS vector",
             """
             CREATE TABLE IF NOT EXISTS sources (
                 id TEXT PRIMARY KEY,
@@ -107,7 +107,10 @@ class Database:
             "CREATE INDEX IF NOT EXISTS chunks_source_idx ON chunks(source_id)",
             "CREATE INDEX IF NOT EXISTS chunks_search_idx ON chunks USING GIN(search_vector)",
         ]
-        with self.connection() as conn:
+        with self.connection(register_pgvector=False) as conn:
+            # register_vector() queries pg_type, so create the extension first.
+            conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            register_vector(conn)
             for statement in statements:
                 conn.execute(statement)
             if self.create_hnsw:
