@@ -118,6 +118,11 @@ services:
   code-search-worker:
     <<: *code-search-defaults
     command: ["code-search", "worker"]
+    # The worker serves no HTTP listener; the image HEALTHCHECK probes
+    # 127.0.0.1:8000 and would always fail. Keep Coolify from reporting the
+    # whole stack unhealthy because of a probe that does not apply.
+    healthcheck:
+      disable: true
 
 volumes:
   coco_data:

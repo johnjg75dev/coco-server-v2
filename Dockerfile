@@ -18,7 +18,7 @@ WORKDIR /app
 COPY code-search/ ./
 # Use the CPU wheel by default; the PyPI CUDA wheel can add several GB of
 # unused libraries on a VPS. GPU users can override the torch installation.
-RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu \
+RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu \
     && pip install --no-cache-dir '.[local]'
 
 ENV PYTHONPATH=/app/src \
