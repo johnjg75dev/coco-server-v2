@@ -8,8 +8,7 @@ from .embeddings import Embedder, build_embedder
 from .vector_store import PostgresVectorStore, QdrantVectorStore, build_vector_store
 
 
-def _clamp(value: float) -> float:
-    return max(0.0, min(1.0, float(value)))
+RRF_K = 60
 
 
 def merge_results(
@@ -18,43 +17,39 @@ def merge_results(
     *,
     limit: int = 10,
 ) -> list[dict[str, Any]]:
-    """Merge ranked vector and keyword results without duplicate chunks."""
+    """Fuse ranked vector and keyword legs with Reciprocal Rank Fusion.
+
+    score(chunk) = Σ over legs 1/(RRF_K + rank). RRF needs no cross-leg score
+    normalization: raw vector cosines and ts_rank values have incomparable
+    scales, and chunks surfaced by both legs must outrank either leg alone.
+    Raw per-leg scores are preserved for transparency; ``score`` is the RRF
+    value.
+    """
     items: dict[str, dict[str, Any]] = {}
     for rank, row in enumerate(vector_results):
         item = items.setdefault(row["chunk_id"], {})
         item.update(row)
         item["vector_score"] = float(row.get("vector_score", 0))
-        item["_vector_rank"] = rank
-    max_keyword = max(
-        (max(0.0, float(row.get("keyword_score", 0))) for row in keyword_results),
-        default=1.0,
-    ) or 1.0
+        item["_vector_rank"] = rank + 1
     for rank, row in enumerate(keyword_results):
         item = items.setdefault(row["chunk_id"], {})
         item.update(row)
         item["keyword_score"] = float(row.get("keyword_score", 0))
-        item["_keyword_rank"] = rank
+        item["_keyword_rank"] = rank + 1
 
     merged: list[dict[str, Any]] = []
     for item in items.values():
-        vector_score = item.get("vector_score")
-        keyword_score = item.get("keyword_score")
-        if vector_score is not None and keyword_score is not None:
-            keyword_component = _clamp(keyword_score / max_keyword)
-            item["score"] = 0.75 * _clamp(vector_score) + 0.25 * keyword_component
-        elif vector_score is not None:
-            item["score"] = _clamp(vector_score)
-        else:
-            item["score"] = _clamp(keyword_score / max_keyword if keyword_score is not None else 0)
-        item.pop("_vector_rank", None)
-        item.pop("_keyword_rank", None)
+        rrf = 0.0
+        vector_rank = item.pop("_vector_rank", None)
+        keyword_rank = item.pop("_keyword_rank", None)
+        if vector_rank is not None:
+            rrf += 1.0 / (RRF_K + vector_rank)
+        if keyword_rank is not None:
+            rrf += 1.0 / (RRF_K + keyword_rank)
+        item["score"] = rrf
         merged.append(item)
     merged.sort(
-        key=lambda row: (
-            row["score"],
-            row.get("vector_score", 0),
-            row.get("keyword_score", 0),
-        ),
+        key=lambda row: (row["score"], row.get("vector_score", 0.0)),
         reverse=True,
     )
     return merged[: max(1, limit)]

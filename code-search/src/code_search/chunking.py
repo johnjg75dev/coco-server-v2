@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -7,6 +8,8 @@ from pathlib import Path
 from typing import Iterator
 
 from .models import IngestionStats
+
+logger = logging.getLogger(__name__)
 
 
 CODE_EXTENSIONS = {
@@ -72,13 +75,28 @@ def chunk_text(
     *,
     max_chars: int = 6000,
     overlap_chars: int = 500,
+    language: str | None = None,
 ) -> list[TextChunk]:
-    """Split text into bounded, line-aware chunks with a small overlap.
+    """Split text into bounded chunks.
 
-    The splitter prefers blank lines and newlines near the size limit. It does
-    not attempt to be a compiler; the metadata still lets callers filter and
-    rank results by file and symbol.
+    Source code is chunked at tree-sitter grammar boundaries (see
+    ast_chunking.py) with dotted symbol lineages; anything else — or any
+    parse failure — falls back to line-aware windows, preferring blank lines
+    and newlines near the size limit.
     """
+    if language:
+        from .ast_chunking import chunk_code
+
+        try:
+            chunks = chunk_code(text, language, max_chars=max_chars)
+        except Exception:
+            logger.warning(
+                "AST chunking failed for language %s; falling back to line windows",
+                language, exc_info=True,
+            )
+            chunks = None
+        if chunks:
+            return chunks
     if max_chars < 200:
         raise ValueError("max_chars must be at least 200")
     if overlap_chars < 0 or overlap_chars >= max_chars // 2:

@@ -77,13 +77,14 @@ class Indexer:
         store_document_content: bool = False,
     ) -> None:
         normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        language = language or language_for_path(path)
         chunks = chunk_text(
-            normalized, max_chars=max_chars, overlap_chars=overlap_chars
+            normalized, max_chars=max_chars, overlap_chars=overlap_chars,
+            language=language,
         )
         if not chunks:
             self.stats.skipped += 1
             return
-        language = language or language_for_path(path)
         document_id = stable_uuid(self.source_id, path)
         metadata = dict(metadata or {})
         metadata.update(

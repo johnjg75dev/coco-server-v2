@@ -273,7 +273,31 @@ docker compose exec app code-search search "Android Binder transaction" --mode h
 docker compose exec app code-search search "ServiceManager" --mode keyword --limit 10
 ```
 
-Search results contain the chunk text, source/path, line range, score, and (when available) a link to the original GitHub, Android, or arXiv source. Keyword-only search does not call an embedding provider; vector and hybrid modes use the configured local or Voyage embedder.
+Search results contain the chunk text, source/path, line range, score, and (when available) a link to the original GitHub, Android, or arXiv source. Keyword-only search does not call an embedding provider; vector and hybrid modes use the configured embedder.
+
+Hybrid mode fuses the vector and keyword legs with **Reciprocal Rank Fusion**
+(`score = Σ 1/(60 + rank)` per leg) instead of blending raw scores. Cosine
+similarity and Postgres ts_rank live on different scales, so RRF is what makes
+"found by both a semantic match and an exact token match" reliably outrank a
+strong single-leg hit. Raw `vector_score` / `keyword_score` are still returned
+alongside the fused `score`.
+
+### AST-aware code chunking
+
+Source files are split by their syntax tree (tree-sitter grammars for Python,
+Go, JavaScript/TypeScript/TSX, Rust, Java, Kotlin, Swift, Ruby, PHP, C, C++,
+C#, and Bash). Each function/class/struct/impl declaration becomes its own
+chunk; small non-declaration runs (imports, comments) are packed together;
+oversized containers recurse into their children. Chunk symbols are dotted
+lineages, e.g. `IngestionService._fail_source` or `BillingService` for a class
+block, and line ranges come straight from node positions. Anything that does
+not parse, or a language without a grammar, falls back to the line-aware
+window splitter (`.md`, `.yaml`, `.json`, `.txt`, crawl pages, arXiv text).
+
+The chunker never splits inside a function unless that function alone exceeds
+the budget; then its body is windowed on line boundaries. Re-ingesting a
+source after changing the chunker (or switching embedding models) replaces
+its chunks with the new ones.
 
 ## Optional Qdrant mode
 
