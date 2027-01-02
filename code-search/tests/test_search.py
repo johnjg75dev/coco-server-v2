@@ -34,6 +34,34 @@ def test_chunks_in_both_legs_outrank_single_leg():
     assert results[0]["score"] > results[1]["score"]
 
 
+def test_single_leg_modes_report_raw_scores():
+    class Embedder:
+        def embed_query(self, q):
+            return [0.1, 0.2]
+
+    class Store:
+        def search(self, vector, *, source_id, limit):
+            return [
+                {"chunk_id": "a", "vector_score": 0.87},
+                {"chunk_id": "b", "vector_score": 0.42},
+            ]
+
+    class DB:
+        def keyword_search(self, q, *, source_id, limit):
+            return [{"chunk_id": "a", "keyword_score": 3.5}]
+
+    service = SearchService(
+        Settings(database_url="postgresql://unused"),
+        db=DB(),  # type: ignore[arg-type]
+        embedder=Embedder(),  # type: ignore[arg-type]
+        store=Store(),  # type: ignore[arg-type]
+    )
+    vector = service.search("q", mode="vector")
+    assert [row["score"] for row in vector] == [0.87, 0.42]
+    keyword = service.search("q", mode="keyword")
+    assert keyword[0]["score"] == 3.5
+
+
 def test_search_service_constructs_default_store(monkeypatch):
     marker = object()
     monkeypatch.setattr("code_search.search.build_vector_store", lambda *_: marker)

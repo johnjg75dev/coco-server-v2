@@ -98,7 +98,17 @@ class SearchService:
             keyword_results = self.db.keyword_search(
                 query, source_id=source_id, limit=candidate_limit
             )
-        return merge_results(vector_results, keyword_results, limit=limit)
+        results = merge_results(vector_results, keyword_results, limit=limit)
+        # ponytail: RRF (1/(60+rank) ≈ 0.016) only makes sense across two legs.
+        # Single-leg modes surface the raw cosine / ts_rank so the UI shows a
+        # real similarity; drop this if the UI switches to showing vector_score.
+        if mode == "vector":
+            for row in results:
+                row["score"] = row["vector_score"]
+        elif mode == "keyword":
+            for row in results:
+                row["score"] = row["keyword_score"]
+        return results
 
     def close(self) -> None:
         self.embedder.close()
