@@ -1165,6 +1165,105 @@ const page: App.I18n.Schema['translation']['page'] = {
     title: '搜索设置'
   },
   setupLater: '稍后设置',
+  code_search: {
+    tabs: {
+      search: '搜索',
+      ingestion: '数据摄取',
+      jobs: '任务',
+      workers: '工作节点'
+    },
+    search: {
+      title: '语义代码搜索',
+      placeholder: '搜索代码、符号、文件或文档',
+      submit: '搜索',
+      modeHybrid: '混合',
+      modeVector: '语义向量',
+      modeKeyword: '关键词',
+      allSources: '全部来源',
+      resultCount: '{{count}} 条结果',
+      openSource: '打开原文',
+      empty: '暂无结果',
+      error: '搜索失败'
+    },
+    sources: {
+      label: '已索引来源',
+      refresh: '刷新来源',
+      deleteConfirm: '删除来源 "{{name}}" 及其全部已索引分片？',
+      deleteFailed: '删除来源失败'
+    },
+    ingest: {
+      start: '开始摄取',
+      submitted: '摄取任务 {{jobId}} 已入队，请在“任务”页跟踪进度。',
+      submitFailed: '提交摄取任务失败',
+      github: {
+        title: '摄取 GitHub 仓库',
+        desc: '使用浅层 tarball 而非持久克隆。私有仓库需在工作节点配置 GITHUB_TOKEN。',
+        repo: '仓库',
+        repoRequired: '请输入仓库（owner/name）',
+        ref: '分支、标签或提交'
+      },
+      site: {
+        title: '摄取公开网站',
+        desc: '同域抓取，遵循 robots.txt 并限制页数。',
+        url: '起始 URL',
+        urlRequired: '请输入起始 URL',
+        urlInvalid: '请输入合法 URL',
+        maxPages: '最大页数'
+      },
+      aosp: {
+        title: '摄取 AOSP 项目',
+        desc: '部分克隆，一次一个项目。除非显式启用，否则不进行全量同步。',
+        branch: 'Manifest 分支或标签',
+        manifestUrl: 'Manifest URL',
+        projects: '项目（逗号分隔）',
+        allowFull: '允许全量 manifest 同步（不推荐）'
+      },
+      arxiv: {
+        title: '摄取 arXiv 论文',
+        desc: '可用时索引完整 PDF 文本，否则使用摘要。',
+        mode: '输入类型',
+        modeIds: '论文 ID / URL',
+        modeQuery: '关键词或 arXiv 查询',
+        input: 'arXiv 输入',
+        inputRequired: '请提供论文 ID 或查询',
+        maxResults: '最大查询结果数',
+        includePdf: '包含完整 PDF 文本（摘要兜底）'
+      }
+    },
+    jobs: {
+      all: '全部',
+      logs: '日志',
+      error: '错误',
+      retry: '重试',
+      requeued: '任务已重新入队',
+      retryFailed: '重新入队失败',
+      logsTitle: '任务日志 — {{jobId}}',
+      errorTitle: '任务错误 — {{jobId}}',
+      noLogs: '暂无日志',
+      columns: {
+        kind: '类型',
+        status: '状态',
+        id: '任务 ID',
+        attempts: '尝试次数',
+        stats: '统计',
+        createdAt: '入队时间'
+      }
+    },
+    workers: {
+      hint: '工作节点定期向 Postgres 发送心跳；心跳超过阈值即视为失联。',
+      staleThreshold: '心跳超过 {{seconds}} 秒的工作节点将被视为失联。',
+      columns: {
+        worker: '工作节点',
+        host: '主机',
+        status: '状态',
+        heartbeat: '心跳',
+        currentJob: '当前任务',
+        succeeded: '已完成',
+        failed: '失败',
+        startedAt: '启动时间'
+      }
+    }
+  },
   preview: {
     title: '文档预览',
     labels: {

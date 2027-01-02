@@ -82,6 +82,7 @@ const route: App.I18n.Schema['translation']['route'] = {
   role_edit: 'Edit Role',
   auth_new: 'New Authorization',
   auth_edit: 'Edit Authorization',
+  'code-search': 'Code Search',
   user_new: 'New User',
   user_edit: 'Edit User',
   connector_new: 'New Connector',

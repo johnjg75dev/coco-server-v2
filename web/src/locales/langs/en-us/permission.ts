@@ -15,6 +15,11 @@ const permission = {
   'coco#attachment/delete': 'Delete Attachment',
   'coco#attachment/search': 'Search Attachment',
 
+  // 💻 Code Search
+  code_search: 'Code Search',
+  'coco#code_search/search': 'Search Code',
+  'coco#code_search/update': 'Manage Code Search',
+
   // 🔗 Integration
   integration: 'Integration',
   'coco#integration/create': 'Create Integration',

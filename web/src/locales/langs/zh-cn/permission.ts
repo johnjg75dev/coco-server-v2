@@ -15,6 +15,11 @@ const permission = {
   'coco#attachment/delete': '删除附件',
   'coco#attachment/search': '搜索附件',
 
+  // 💻 代码搜索
+  code_search: '代码搜索',
+  'coco#code_search/search': '搜索代码',
+  'coco#code_search/update': '管理代码搜索',
+
   // 🔗 集成
   integration: '集成',
   'coco#integration/create': '创建集成',
