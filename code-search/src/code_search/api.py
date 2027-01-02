@@ -7,6 +7,7 @@ import io
 import threading
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -276,6 +277,11 @@ def list_jobs(
     return _database(request.app.state.settings).list_jobs(status=status, limit=limit)
 
 
+@app.get("/api/jobs/summary", dependencies=[Depends(authorize)])
+def jobs_summary(request: Request):
+    return _database(request.app.state.settings).job_status_counts()
+
+
 @app.get("/api/jobs/{job_id}", dependencies=[Depends(authorize)])
 def get_job(request: Request, job_id: str):
     job = _database(request.app.state.settings).get_job(job_id)
@@ -293,6 +299,33 @@ def retry_job(request: Request, job_id: str):
     if db.get_job(job_id) is None:
         raise HTTPException(status_code=404, detail="Job not found")
     raise HTTPException(status_code=409, detail="Only failed jobs can be retried")
+
+
+def _worker_view(row: dict[str, Any], *, now: datetime, stale_after: float) -> dict[str, Any]:
+    last_seen = row.get("last_seen_at")
+    age = None
+    if isinstance(last_seen, datetime):
+        if last_seen.tzinfo is None:
+            last_seen = last_seen.replace(tzinfo=timezone.utc)
+        age = max(0.0, (now - last_seen).total_seconds())
+    view = dict(row)
+    view["age_seconds"] = age
+    view["status"] = "active" if (age is not None and age <= stale_after) else "stale"
+    return view
+
+
+@app.get("/api/workers", dependencies=[Depends(authorize)])
+def workers(request: Request):
+    settings = request.app.state.settings
+    stale_after = settings.worker_heartbeat_stale_seconds
+    now = datetime.now(timezone.utc)
+    rows = _database(settings).list_workers()
+    return {
+        "stale_after_seconds": stale_after,
+        "workers": [
+            _worker_view(row, now=now, stale_after=stale_after) for row in rows
+        ],
+    }
 
 
 @app.get("/api/sources", dependencies=[Depends(authorize)])

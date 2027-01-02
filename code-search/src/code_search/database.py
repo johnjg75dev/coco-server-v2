@@ -122,6 +122,19 @@ class Database:
             "CREATE INDEX IF NOT EXISTS chunks_search_idx ON chunks USING GIN(search_vector)",
             "CREATE INDEX IF NOT EXISTS ingestion_jobs_queue_idx ON ingestion_jobs(status, next_attempt_at, created_at)",
             "CREATE INDEX IF NOT EXISTS ingestion_jobs_lease_idx ON ingestion_jobs(status, lease_expires_at)",
+            """
+            CREATE TABLE IF NOT EXISTS worker_heartbeats (
+                worker_id TEXT PRIMARY KEY,
+                hostname TEXT NOT NULL,
+                pid INTEGER NOT NULL,
+                started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                current_job_id TEXT,
+                jobs_succeeded INTEGER NOT NULL DEFAULT 0,
+                jobs_failed INTEGER NOT NULL DEFAULT 0
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS worker_heartbeats_seen_idx ON worker_heartbeats(last_seen_at)",
         ]
         with self.connection(register_pgvector=False) as conn:
             # app and worker can start simultaneously during the first deploy.
@@ -595,3 +608,82 @@ class Database:
                 "SELECT * FROM ingestion_jobs WHERE id = %s", (job_id,)
             ).fetchone()
         return dict(row) if row else None
+
+    def job_status_counts(self) -> dict[str, int]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT status, count(*) AS count FROM ingestion_jobs GROUP BY status"
+            ).fetchall()
+        counts = {str(row["status"]): int(row["count"]) for row in rows}
+        return {
+            status: counts.get(status, 0)
+            for status in ("queued", "running", "succeeded", "failed")
+        }
+
+    def record_worker_heartbeat(
+        self,
+        worker_id: str,
+        hostname: str,
+        pid: int,
+        current_job_id: str | None = None,
+        *,
+        succeeded_delta: int = 0,
+        failed_delta: int = 0,
+    ) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO worker_heartbeats (
+                    worker_id, hostname, pid, current_job_id,
+                    jobs_succeeded, jobs_failed
+                )
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (worker_id) DO UPDATE SET
+                    hostname = EXCLUDED.hostname,
+                    pid = EXCLUDED.pid,
+                    current_job_id = EXCLUDED.current_job_id,
+                    last_seen_at = now(),
+                    jobs_succeeded = worker_heartbeats.jobs_succeeded + %s,
+                    jobs_failed = worker_heartbeats.jobs_failed + %s
+                """,
+                (
+                    worker_id,
+                    hostname,
+                    int(pid),
+                    current_job_id,
+                    max(0, succeeded_delta),
+                    max(0, failed_delta),
+                    max(0, succeeded_delta),
+                    max(0, failed_delta),
+                ),
+            )
+
+    def list_workers(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM worker_heartbeats
+                ORDER BY last_seen_at DESC LIMIT %s
+                """,
+                (max(1, min(1000, limit)),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def latest_worker_heartbeat(self, hostname: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM worker_heartbeats
+                WHERE hostname = %s
+                ORDER BY last_seen_at DESC LIMIT 1
+                """,
+                (hostname,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_worker_heartbeat(self, worker_id: str) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                "DELETE FROM worker_heartbeats WHERE worker_id = %s",
+                (worker_id,),
+            )

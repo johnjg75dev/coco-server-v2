@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
 import threading
+import uuid
 from typing import Any, Callable
 
 from .config import Settings
@@ -112,6 +114,11 @@ class JobWorker:
         self._service: IngestionService | None = None
         self._stopped = threading.Event()
         self._db_initialized = False
+        self.worker_id = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
+        self._current_job_id: str | None = None
+        self._state_lock = threading.Lock()
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread: threading.Thread | None = None
 
     def _ensure_db_initialized(self) -> None:
         if not self._db_initialized:
@@ -124,6 +131,54 @@ class JobWorker:
             self._service = self.service_factory(self.settings)
         return self._service
 
+    def _record_heartbeat(
+        self,
+        *,
+        current_job_id: str | None,
+        succeeded_delta: int = 0,
+        failed_delta: int = 0,
+    ) -> None:
+        try:
+            self.db.record_worker_heartbeat(
+                self.worker_id,
+                socket.gethostname(),
+                os.getpid(),
+                current_job_id,
+                succeeded_delta=succeeded_delta,
+                failed_delta=failed_delta,
+            )
+        except Exception:
+            # The queue lease is the source of truth; a missed heartbeat must
+            # never kill the worker. The next beat (or lease recovery) heals it.
+            logger.warning("Could not record worker heartbeat", exc_info=True)
+
+    def _worker_heartbeat_loop(self) -> None:
+        interval = max(1.0, self.settings.worker_heartbeat_interval)
+        # Beat immediately so the Docker healthcheck flips healthy quickly.
+        while not self._heartbeat_stop.is_set():
+            with self._state_lock:
+                job_id = self._current_job_id
+            self._record_heartbeat(current_job_id=job_id)
+            if self._heartbeat_stop.wait(interval):
+                break
+
+    def _start_worker_heartbeat(self) -> None:
+        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
+            return
+        self._heartbeat_stop.clear()
+        self._heartbeat_thread = threading.Thread(
+            target=self._worker_heartbeat_loop,
+            name="worker-heartbeat",
+            daemon=True,
+        )
+        self._heartbeat_thread.start()
+
+    def _stop_worker_heartbeat(self) -> None:
+        self._heartbeat_stop.set()
+        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
+            self._heartbeat_thread.join(timeout=2)
+        self._heartbeat_thread = None
+
     def run_once(self) -> bool:
         """Claim and execute at most one job; return whether one was claimed."""
         self._ensure_db_initialized()
@@ -131,6 +186,10 @@ class JobWorker:
         if job is None:
             return False
         job_id = str(job["id"])
+        with self._state_lock:
+            self._current_job_id = job_id
+        self._record_heartbeat(current_job_id=job_id)
+        outcome: str | None = None
         kind = str(job["kind"])
         payload = job.get("payload") or {}
         attempts = int(job.get("attempts") or 1)
@@ -146,6 +205,9 @@ class JobWorker:
                 )
             except Exception:
                 logger.exception("Could not record exhausted job %s", job_id)
+            with self._state_lock:
+                self._current_job_id = None
+            self._record_heartbeat(current_job_id=None, failed_delta=1)
             return True
         heartbeat = _LeaseHeartbeat(
             self.db, job_id, self.settings.job_lease_seconds
@@ -156,7 +218,9 @@ class JobWorker:
             service.initialize()
             stats = dispatch_ingestion(service, kind, payload)
             self.db.succeed_job(job_id, stats)
+            outcome = "succeeded"
         except Exception as exc:
+            outcome = "failed"
             error = redact_error(self.settings, exc)
             delay = (
                 None
@@ -184,6 +248,13 @@ class JobWorker:
                 )
         finally:
             heartbeat.stop()
+            with self._state_lock:
+                self._current_job_id = None
+            self._record_heartbeat(
+                current_job_id=None,
+                succeeded_delta=1 if outcome == "succeeded" else 0,
+                failed_delta=1 if outcome == "failed" else 0,
+            )
         return True
 
     def run_forever(self) -> None:
@@ -193,21 +264,31 @@ class JobWorker:
             self.settings.job_retry_interval,
             self.settings.job_max_attempts,
         )
-        while not self._stopped.is_set():
-            try:
-                if not self.run_once():
+        self._ensure_db_initialized()
+        self._start_worker_heartbeat()
+        try:
+            while not self._stopped.is_set():
+                try:
+                    if not self.run_once():
+                        self._stopped.wait(self.settings.job_poll_interval)
+                except Exception:
+                    # Postgres can be temporarily unavailable during a deployment.
+                    # Keep the process alive and retry; queued rows remain durable.
+                    logger.exception("Job worker iteration failed")
                     self._stopped.wait(self.settings.job_poll_interval)
-            except Exception:
-                # Postgres can be temporarily unavailable during a deployment.
-                # Keep the process alive and retry; queued rows remain durable.
-                logger.exception("Job worker iteration failed")
-                self._stopped.wait(self.settings.job_poll_interval)
+        finally:
+            self._stop_worker_heartbeat()
 
     def stop(self) -> None:
         self._stopped.set()
 
     def close(self) -> None:
         self.stop()
+        self._stop_worker_heartbeat()
+        try:
+            self.db.delete_worker_heartbeat(self.worker_id)
+        except Exception:
+            logger.warning("Could not delete worker heartbeat row", exc_info=True)
         if self._service is not None:
             self._service.close()
             self._service = None

@@ -118,11 +118,14 @@ services:
   code-search-worker:
     <<: *code-search-defaults
     command: ["code-search", "worker"]
-    # The worker serves no HTTP listener; the image HEALTHCHECK probes
-    # 127.0.0.1:8000 and would always fail. Keep Coolify from reporting the
-    # whole stack unhealthy because of a probe that does not apply.
+    # The worker serves no HTTP listener, so the image's server healthcheck
+    # does not apply. Liveness = the worker's Postgres heartbeat is fresh.
     healthcheck:
-      disable: true
+      test: ["CMD-SHELL", "python -m code_search.healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
 
 volumes:
   coco_data:

@@ -41,6 +41,21 @@
     a { color:var(--accent); }
     .sources { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
     .source { border:1px solid var(--line); border-radius:6px; padding:6px 9px; font-size:12px; color:var(--muted); }
+    .pill { display:inline-block; border-radius:999px; padding:2px 10px; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.04em; }
+    .pill.queued { background:#1e3a5f; color:#93c5fd; } .pill.running { background:#3b2f0b; color:#fde68a; }
+    .pill.succeeded { background:#0f3320; color:#86efac; } .pill.failed { background:#3b1414; color:#fca5a5; }
+    .pill.active { background:#0f3320; color:#86efac; } .pill.stale { background:#3b1414; color:#fca5a5; }
+    .counts { display:grid; grid-template-columns:repeat(auto-fit,minmax(110px,1fr)); gap:10px; margin:12px 0; }
+    .count { border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+    .count b { display:block; font-size:22px; } .count span { color:var(--muted); font-size:12px; }
+    .filters { display:flex; gap:8px; margin:12px 0; flex-wrap:wrap; }
+    .filters button.active { color:var(--accent); border-color:var(--accent); }
+    .jobrow { border-top:1px solid var(--line); padding:12px 0; display:flex; gap:12px; align-items:flex-start; justify-content:space-between; }
+    .jobrow .actions { margin:0; }
+    .jobrow details { margin-top:6px; } .jobrow details pre { max-height:160px; margin:6px 0 0; }
+    table.workers { width:100%; border-collapse:collapse; margin-top:12px; }
+    table.workers th, table.workers td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); font-size:13px; overflow-wrap:anywhere; }
+    table.workers th { color:var(--muted); font-weight:600; }
   </style>
 </head>
 <body>
@@ -57,6 +72,8 @@
     <button data-tab="aosp">AOSP</button>
     <button data-tab="site">Website</button>
     <button data-tab="arxiv">arXiv</button>
+    <button data-tab="jobs">Jobs</button>
+    <button data-tab="workers">Workers</button>
   </nav>
 
   <section id="tab-search" class="tab active">
@@ -82,6 +99,29 @@
   <section id="tab-site" class="tab"><div class="panel"><h2>Ingest a public website</h2><p class="hint">Same-host crawling, robots.txt, public-address checks, and bounded pages.</p><form id="siteForm"><div class="grid"><div class="wide"><label for="siteUrl">Starting URL</label><input id="siteUrl" type="url" required placeholder="https://example.com/docs"></div><div><label for="maxPages">Maximum pages</label><input id="maxPages" type="number" min="1" max="1000" value="20"></div></div><div class="actions"><button type="submit">Start website ingestion</button></div></form><div id="siteStatus" class="status"></div></div></section>
 
   <section id="tab-arxiv" class="tab"><div class="panel"><h2>Ingest arXiv papers</h2><p class="hint">Enter paper IDs/URLs or a keyword/arXiv query. Full PDF text is indexed when available; otherwise the abstract is used.</p><form id="arxivForm"><div class="grid"><div><label for="arxivMode">Input type</label><select id="arxivMode"><option value="ids">Paper IDs / URLs</option><option value="query">Keyword or arXiv query</option></select></div><div><label for="arxivMaxResults">Maximum query results</label><input id="arxivMaxResults" type="number" min="1" max="25" value="5"></div><div class="wide"><label for="arxivInput">arXiv input</label><input id="arxivInput" required placeholder="1706.03762, hep-th/9901001, or cat:cs.AI"></div><div><label style="display:flex;gap:8px;align-items:center;color:var(--text)"><input id="arxivPdf" type="checkbox" checked style="width:auto"> Include full PDF text (abstract fallback)</label></div></div><div class="actions"><button type="submit">Start arXiv ingestion</button></div></form><div id="arxivStatus" class="status"></div></div></section>
+  <section id="tab-jobs" class="tab"><div class="panel">
+    <h2>Ingestion jobs</h2>
+    <p class="hint">Durable queue backed by Postgres. Failed jobs keep their retry budget and can be requeued. Auto-refreshes every 5s while this tab is visible.</p>
+    <div class="counts" id="jobCounts"></div>
+    <div class="filters" id="jobFilters">
+      <button data-status="" class="secondary active" type="button">All</button>
+      <button data-status="queued" class="secondary" type="button">Queued</button>
+      <button data-status="running" class="secondary" type="button">Running</button>
+      <button data-status="succeeded" class="secondary" type="button">Succeeded</button>
+      <button data-status="failed" class="secondary" type="button">Failed</button>
+    </div>
+    <div class="actions" style="margin-top:0"><button id="refreshJobs" class="secondary" type="button">Refresh</button></div>
+    <div id="jobsStatus" class="status"></div>
+    <div id="jobsList"></div>
+  </div></section>
+
+  <section id="tab-workers" class="tab"><div class="panel">
+    <h2>Workers</h2>
+    <p class="hint">Workers heartbeat into Postgres every few seconds. A worker is <b>stale</b> when its heartbeat is older than the stale threshold; restarting a worker clears its row. Auto-refreshes every 5s while this tab is visible.</p>
+    <div class="actions" style="margin-top:0"><button id="refreshWorkers" class="secondary" type="button">Refresh</button></div>
+    <div id="workersStatus" class="status"></div>
+    <div id="workersList"></div>
+  </div></section>
 </main>
 <script>
   // API paths are relative (no leading slash) so the UI works both at the
@@ -110,7 +150,7 @@
   }
   $('searchForm').onsubmit = async (event) => { event.preventDefault(); status('searchStatus','Searching…'); $('results').replaceChildren(); try { const params = new URLSearchParams({q:$('query').value, mode:$('mode').value, limit:$('limit').value}); const data=await api('api/search?'+params); status('searchStatus', data.results.length + ' results', 'ok'); data.results.forEach(row=>$('results').append(resultCard(row))); } catch(e) { status('searchStatus',e.message,'error'); } };
   $('refreshSources').onclick = loadSources;
-  document.querySelectorAll('nav button').forEach(button => button.onclick = () => { document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active',b===button)); document.querySelectorAll('.tab').forEach(tab=>tab.classList.toggle('active',tab.id==='tab-'+button.dataset.tab)); });
+  document.querySelectorAll('nav button').forEach(button => button.onclick = () => { document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active',b===button)); document.querySelectorAll('.tab').forEach(tab=>tab.classList.toggle('active',tab.id==='tab-'+button.dataset.tab)); if (button.dataset.tab === 'jobs') loadJobs(); else if (button.dataset.tab === 'workers') loadWorkers(); });
   async function pollJob(job, statusId) { status(statusId,'Job '+job.job_id+' queued…'); for (let i=0;i<150;i++) { await new Promise(r=>setTimeout(r,2000)); const current=await api(job.status_url); if (current.status==='succeeded') { status(statusId,'Ingestion complete: '+JSON.stringify(current.stats),'ok'); loadSources(); return; } if (current.status==='failed') { status(statusId,'Ingestion failed: '+(current.error||'unknown error'),'error'); return; } } status(statusId,'Job is still running; poll '+job.status_url); }
   function submitIngestion(form, path, body, statusId) { form.onsubmit=async(event)=>{event.preventDefault(); try { const job=await api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body())}); pollJob(job,statusId).catch(e=>status(statusId,e.message,'error')); } catch(e) { status(statusId,e.message,'error'); } }; }
   submitIngestion($('githubForm'),'api/ingest/github',()=>({repo:$('repo').value,ref:$('ref').value}),'githubStatus');
@@ -125,6 +165,70 @@
       include_pdf: $('arxivPdf').checked
     };
   },'arxivStatus');
+  // --- Jobs & Workers dashboard ---
+  let jobFilter = '';
+  function fmtTs(s) { return s ? new Date(s).toLocaleString() : '—'; }
+  function fmtAge(s) { if (s == null) return '—'; s = Number(s); if (s < 90) return Math.round(s) + 's ago'; if (s < 5400) return Math.round(s / 60) + 'm ago'; return (s / 3600).toFixed(1) + 'h ago'; }
+  function esc(s) { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+  function pill(s) { return '<span class="pill ' + esc(s) + '">' + esc(s) + '</span>'; }
+  async function loadJobCounts() {
+    try {
+      const c = await api('api/jobs/summary');
+      $('jobCounts').innerHTML = ['queued','running','succeeded','failed'].map(k => '<div class="count"><b>' + (c[k] ?? 0) + '</b><span>' + k + '</span></div>').join('');
+    } catch (e) { status('jobsStatus', e.message, 'error'); }
+  }
+  function jobCard(job) {
+    const el = document.createElement('article'); el.className = 'jobrow';
+    const stats = job.stats && Object.keys(job.stats).length ? ' · stats ' + JSON.stringify(job.stats) : '';
+    const err = job.error ? '<details><summary>error (attempt ' + esc(job.attempts) + '/' + esc(job.max_attempts) + ')</summary><pre>' + esc(job.error) + '</pre></details>' : '';
+    el.innerHTML = '<div><div><b>' + esc(job.kind) + '</b> ' + pill(job.status) + ' <span class="meta">' + esc(job.id) + '</span></div>'
+      + '<div class="meta">queued ' + fmtTs(job.created_at) + (job.started_at ? ' · started ' + fmtTs(job.started_at) : '') + (job.finished_at ? ' · finished ' + fmtTs(job.finished_at) : '') + ' · attempts ' + esc(job.attempts) + '/' + esc(job.max_attempts) + esc(stats) + '</div>'
+      + err + '</div>'
+      + (job.status === 'failed' ? '<div class="actions"><button class="secondary retry" data-id="' + esc(job.id) + '" type="button">Retry</button></div>' : '');
+    return el;
+  }
+  async function loadJobs() {
+    try {
+      const rows = await api('api/jobs' + (jobFilter ? '?status=' + jobFilter + '&limit=50' : '?limit=50'));
+      const list = $('jobsList'); list.replaceChildren();
+      if (!rows.length) status('jobsStatus', 'No jobs' + (jobFilter ? ' in state ' + jobFilter : ''), 'ok');
+      else { status('jobsStatus', rows.length + ' job(s)', 'ok'); rows.forEach(r => list.append(jobCard(r))); }
+      loadJobCounts();
+    } catch (e) { status('jobsStatus', e.message, 'error'); }
+  }
+  $('refreshJobs').onclick = loadJobs;
+  $('jobFilters').addEventListener('click', (event) => {
+    const btn = event.target.closest('button'); if (!btn) return;
+    jobFilter = btn.dataset.status || '';
+    $('jobFilters').querySelectorAll('button').forEach(b => b.classList.toggle('active', b === btn));
+    loadJobs();
+  });
+  $('jobsList').addEventListener('click', async (event) => {
+    const btn = event.target.closest('button.retry'); if (!btn) return;
+    btn.disabled = true;
+    try { await api('api/jobs/' + encodeURIComponent(btn.dataset.id) + '/retry', { method: 'POST' }); status('jobsStatus', 'Job requeued', 'ok'); loadJobs(); }
+    catch (e) { status('jobsStatus', e.message, 'error'); btn.disabled = false; }
+  });
+  async function loadWorkers() {
+    try {
+      const data = await api('api/workers');
+      const rows = data.workers || [];
+      const el = $('workersList');
+      if (!rows.length) { el.replaceChildren(); status('workersStatus', 'No worker heartbeats recorded yet. Workers appear here once they start and connect to Postgres.', ''); return; }
+      const stale = data.stale_after_seconds;
+      el.innerHTML = '<table class="workers"><thead><tr><th>Worker</th><th>Host</th><th>Status</th><th>Heartbeat</th><th>Current job</th><th>Done</th><th>Failed</th><th>Started</th></tr></thead><tbody>'
+        + rows.map(w => '<tr><td>' + esc(w.worker_id) + '</td><td>' + esc(w.hostname) + '</td><td>' + pill(w.status) + '</td><td>' + fmtAge(w.age_seconds) + '</td><td>' + esc(w.current_job_id || '—') + '</td><td>' + (w.jobs_succeeded ?? 0) + '</td><td>' + (w.jobs_failed ?? 0) + '</td><td>' + fmtTs(w.started_at) + '</td></tr>').join('')
+        + '</tbody></table><p class="hint">stale threshold: ' + esc(stale) + 's</p>';
+      status('workersStatus', rows.length + ' worker(s)', 'ok');
+    } catch (e) { $('workersList').replaceChildren(); status('workersStatus', e.message, 'error'); }
+  }
+  $('refreshWorkers').onclick = loadWorkers;
+  setInterval(() => {
+    if (!apiKey() || document.hidden) return;
+    const active = document.querySelector('.tab.active');
+    if (active && active.id === 'tab-jobs') loadJobs();
+    else if (active && active.id === 'tab-workers') loadWorkers();
+  }, 5000);
   loadConfig(); loadSources();
 </script>
 </body>

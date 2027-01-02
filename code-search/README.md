@@ -145,9 +145,26 @@ not additional requirements for this deployment.
 - Workers claim due rows atomically with `FOR UPDATE SKIP LOCKED`. A lease and
   heartbeat prevent a long job from being claimed by another worker, while an
   expired lease is recovered after a crash.
-- `GET /api/jobs?status=failed` lists exhausted jobs. `POST
-  /api/jobs/{job_id}/retry` manually requeues a failed job with a fresh attempt
-  budget.
+- `GET /api/jobs?status=failed` lists exhausted jobs. `GET /api/jobs/summary`
+  returns per-status counts. `POST /api/jobs/{job_id}/retry` manually requeues
+  a failed job with a fresh attempt budget.
+- The web UI (served at `/`) has **Jobs** and **Workers** tabs: queue counts,
+  a filterable job list with expandable errors and one-click retry, and a
+  live table of worker heartbeats (status, age, current job, jobs
+  succeeded/failed counters). Both tabs auto-refresh every 5 seconds.
+
+### Worker health checks
+
+The worker never serves HTTP, so liveness is tracked through Postgres
+heartbeats instead. Each worker upserts a `worker_heartbeats` row every
+`WORKER_HEARTBEAT_INTERVAL` seconds (default `10`). The Compose file wires
+`python -m code_search.healthcheck` as the worker's Docker healthcheck: it
+exits `0` when this host's heartbeat is fresh (younger than
+`WORKER_HEARTBEAT_STALE_SECONDS`, default `45`) and `1` otherwise, so the
+container — and the Coolify app status — reflects the worker's actual
+liveness. `GET /api/workers` exposes the same data, marking rows `active` or
+`stale`; a clean worker shutdown deletes its row, while a crashed worker goes
+stale after the threshold.
 - For a one-off worker invocation, run `docker compose exec worker
   code-search worker --once` (at most one due job).
 
@@ -306,6 +323,8 @@ All `/api/*` routes except health and the public metadata catalog require `X-API
 - `POST /api/ingest/site` with `{"url":"https://example.com/docs","max_pages":20}`
 - `POST /api/ingest/arxiv` with `{"paper_ids":["1706.03762"],"include_pdf":true}` or `{"query":"graph networks","max_results":5,"include_pdf":false}`
 - `GET /api/jobs` and `GET /api/jobs/{job_id}`
+- `GET /api/jobs/summary` (per-status counts)
+- `GET /api/workers` (heartbeats with active/stale status)
 - `POST /api/jobs/{job_id}/retry`
 - `POST /api/embeddings` with `text`, `image` (base64), or both
 - `GET /api/search?q=...&mode=hybrid&limit=10`

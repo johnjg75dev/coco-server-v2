@@ -63,6 +63,8 @@ class Settings:
     job_max_retry_interval: float = 300.0
     job_max_attempts: int = 5
     job_lease_seconds: float = 900.0
+    worker_heartbeat_interval: float = 10.0
+    worker_heartbeat_stale_seconds: float = 45.0
     source_root: Path = Path("/data/sources")
     cleanup_source: bool = True
     github_token: str = ""
@@ -153,6 +155,12 @@ def load_settings() -> Settings:
         ),
         job_max_attempts=max(1, min(20, _as_int(os.getenv("JOB_MAX_ATTEMPTS"), 5))),
         job_lease_seconds=max(30.0, _as_float(os.getenv("JOB_LEASE_SECONDS"), 900.0)),
+        worker_heartbeat_interval=max(
+            1.0, _as_float(os.getenv("WORKER_HEARTBEAT_INTERVAL"), 10.0)
+        ),
+        worker_heartbeat_stale_seconds=max(
+            5.0, _as_float(os.getenv("WORKER_HEARTBEAT_STALE_SECONDS"), 45.0)
+        ),
         source_root=Path(os.getenv("SOURCE_ROOT", "/data/sources")),
         cleanup_source=_as_bool(os.getenv("CLEANUP_SOURCE"), True),
         github_token=os.getenv("GITHUB_TOKEN", ""),
