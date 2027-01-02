@@ -80,8 +80,9 @@ class SafeWebClient:
     def get(self, url: str) -> WebResponse:
         current = validate_public_url(url)
         for _ in range(6):
-            request = self.client.build_request("GET", current)
-            with self.client.send(request, stream=True) as response:
+            # httpx 0.28 removed send(..., stream=True); client.stream() is the
+            # supported streaming context manager.
+            with self.client.stream("GET", current) as response:
                 if response.status_code in {301, 302, 303, 307, 308}:
                     location = response.headers.get("location")
                     if not location:
