@@ -16,9 +16,15 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY code-search/ ./
-RUN pip install --no-cache-dir .
+# Use the CPU wheel by default; the PyPI CUDA wheel can add several GB of
+# unused libraries on a VPS. GPU users can override the torch installation.
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu \
+    && pip install --no-cache-dir '.[local]'
 
-ENV PYTHONPATH=/app/src
+ENV PYTHONPATH=/app/src \
+    HF_HOME=/data/models \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    TOKENIZERS_PARALLELISM=false
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8000/health || exit 1

@@ -6,9 +6,11 @@ from pathlib import Path
 
 from .config import load_settings
 from .database import Database
+from .embeddings import build_embedder
 from .ingestion import IngestionService
 from .search import SearchService
 from .vector_store import build_vector_store
+from .worker import JobWorker
 
 
 def _print(value) -> None:
@@ -36,6 +38,10 @@ def main(argv: list[str] | None = None) -> None:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("init-db", help="Create database schema and vector collection")
+    worker_parser = subparsers.add_parser("worker", help="Process durable queued jobs")
+    worker_parser.add_argument(
+        "--once", action="store_true", help="process at most one due job and exit"
+    )
 
     github = subparsers.add_parser("ingest-github", help="Ingest one GitHub repository")
     github.add_argument("--repo", required=True, help="owner/repository")
@@ -70,7 +76,7 @@ def main(argv: list[str] | None = None) -> None:
     arxiv.add_argument(
         "--abstract-only",
         action="store_true",
-        help="skip PDF download and index only metadata/abstract text",
+        help="skip PDF downloads and index only metadata/abstract text",
     )
 
     search = subparsers.add_parser("search", help="Search indexed chunks")
@@ -79,12 +85,60 @@ def main(argv: list[str] | None = None) -> None:
     search.add_argument("--limit", type=int, default=10)
     search.add_argument("--source-id")
 
+    embed = subparsers.add_parser("embed", help="Generate a local text/image embedding")
+    embed.add_argument("--text", help="text or caption")
+    embed.add_argument("--image", help="path to an image (requires the local provider)")
+    embed.add_argument(
+        "--input-type", choices=["document", "query"], default="document"
+    )
+
     args = parser.parse_args(argv)
     if args.command == "init-db":
         _init_db()
         return
 
     settings = load_settings()
+    if args.command == "worker":
+        worker = JobWorker(settings)
+        try:
+            if args.once:
+                worker.run_once()
+            else:
+                worker.run_forever()
+        finally:
+            worker.close()
+        return
+
+    if args.command == "embed":
+        if args.text is None and args.image is None:
+            parser.error("embed requires --text, --image, or both")
+        embedder = build_embedder(settings)
+        try:
+            if args.image:
+                if settings.embedding_provider != "local":
+                    raise ValueError("Image embeddings require EMBEDDING_PROVIDER=local")
+                if not settings.embedding_multimodal:
+                    raise ValueError("Image embeddings require LOCAL_EMBEDDING_MULTIMODAL=true")
+                from PIL import Image
+
+                with Image.open(args.image) as source:
+                    image = source.convert("RGB")
+                vector = embedder.embed_image(image, text=args.text)
+            else:
+                vector = embedder.embed(
+                    [args.text or ""], input_type=args.input_type
+                )[0]
+            _print(
+                {
+                    "model": settings.selected_embedding_model,
+                    "dimension": settings.embedding_dim,
+                    "embedding": vector,
+                }
+            )
+        finally:
+            embedder.close()
+        return
+
     if args.command == "ingest-github":
         with IngestionService(settings) as service:
             _print(service.ingest_github(args.repo, args.ref))

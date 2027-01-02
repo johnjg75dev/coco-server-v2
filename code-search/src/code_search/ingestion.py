@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 from .config import Settings
 from .database import Database
-from .embeddings import VoyageEmbedder
+from .embeddings import Embedder, build_embedder
 from .indexer import Indexer
 from .models import IngestionStats, stable_uuid
 from .sources.aosp import (
@@ -43,7 +43,7 @@ class IngestionService:
         settings: Settings,
         *,
         db: Database | None = None,
-        embedder: VoyageEmbedder | None = None,
+        embedder: Embedder | None = None,
         store=None,
     ) -> None:
         self.settings = settings
@@ -52,13 +52,7 @@ class IngestionService:
             embedding_dim=settings.embedding_dim,
             create_hnsw=settings.vector_store == "pgvector",
         )
-        self.embedder = embedder or VoyageEmbedder(
-            settings.voyage_api_key,
-            model=settings.voyage_model,
-            dimension=settings.embedding_dim,
-            base_url=settings.voyage_base_url,
-            batch_size=settings.embedding_batch_size,
-        )
+        self.embedder = embedder or build_embedder(settings)
         self.store = store or build_vector_store(settings, self.db)
         self._initialized = False
         self.stats = IngestionStats()

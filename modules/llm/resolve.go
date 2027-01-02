@@ -5,6 +5,8 @@
 package llm
 
 import (
+	"fmt"
+
 	"infini.sh/coco/core"
 	"infini.sh/coco/modules/common"
 )
@@ -24,6 +26,43 @@ func ResolveModel(t core.LLMType, override *core.ModelId) *core.ModelId {
 		return m
 	}
 	return nil
+}
+
+// EmbeddingDimension returns the vector size for a resolved embedding model.
+// Providers without dimension metadata retain Coco's original 1024-dimensional
+// behavior. Unsupported sizes are rejected before an embedding is indexed.
+func EmbeddingDimension(modelID *core.ModelId) (int, error) {
+	dimension := core.RequiredEmbeddingDimension
+	if modelID == nil {
+		return dimension, nil
+	}
+	if modelID.ProviderID == "" || modelID.ID == "" {
+		return 0, fmt.Errorf("incomplete embedding model reference")
+	}
+	if modelID.Dimension < 0 {
+		return 0, fmt.Errorf("invalid embedding dimension %d for model [%s/%s]", modelID.Dimension, modelID.ProviderID, modelID.ID)
+	}
+	if modelID.Dimension > 0 {
+		dimension = modelID.Dimension
+	} else {
+		provider, err := common.GetModelProvider(modelID.ProviderID)
+		if err != nil {
+			return 0, err
+		}
+		if provider == nil {
+			return 0, fmt.Errorf("model provider [%s] not found", modelID.ProviderID)
+		}
+		if model := provider.GetModel(modelID.ID); model != nil && model.Dimension != 0 {
+			if model.Dimension < 0 {
+				return 0, fmt.Errorf("invalid embedding dimension %d for model [%s/%s]", model.Dimension, modelID.ProviderID, modelID.ID)
+			}
+			dimension = model.Dimension
+		}
+	}
+	if !core.IsSupportedEmbeddingDimensionForModel(modelID.ID, dimension) {
+		return 0, fmt.Errorf("unsupported embedding dimension %d for model [%s/%s]", dimension, modelID.ProviderID, modelID.ID)
+	}
+	return dimension, nil
 }
 
 // defaultModelFor returns d's configured default ModelId for the given LLM

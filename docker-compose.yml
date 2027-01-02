@@ -1,5 +1,61 @@
 name: coco
 
+x-code-search-environment: &code-search-environment
+  DATABASE_URL: postgresql://${POSTGRES_USER:-code_search}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-code_search}
+  API_KEY: ${API_KEY:?Set API_KEY in .env}
+  VOYAGE_API_KEY: ${VOYAGE_API_KEY:-}
+  VOYAGE_BASE_URL: ${VOYAGE_BASE_URL:-https://api.voyageai.com/v1}
+  EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
+  EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+  EMBEDDING_DEVICE: ${EMBEDDING_DEVICE:-cpu}
+  LOCAL_EMBEDDING_MULTIMODAL: ${LOCAL_EMBEDDING_MULTIMODAL:-true}
+  HF_HOME: /data/models
+  HF_HUB_DISABLE_TELEMETRY: "1"
+  HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-false}
+  ROOT_PATH: ${CODE_SEARCH_ROOT_PATH:-}
+  VECTOR_STORE: ${VECTOR_STORE:-pgvector}
+  QDRANT_URL: http://qdrant:6333
+  QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+  QDRANT_COLLECTION: ${QDRANT_COLLECTION:-code_chunks}
+  # Leave unset so load_settings can use the selected model's catalog default.
+  EMBEDDING_DIM: ${EMBEDDING_DIM:-}
+  EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-16}
+  JOB_POLL_INTERVAL: ${JOB_POLL_INTERVAL:-2}
+  JOB_RETRY_INTERVAL: ${JOB_RETRY_INTERVAL:-30}
+  JOB_MAX_RETRY_INTERVAL: ${JOB_MAX_RETRY_INTERVAL:-300}
+  JOB_MAX_ATTEMPTS: ${JOB_MAX_ATTEMPTS:-5}
+  JOB_LEASE_SECONDS: ${JOB_LEASE_SECONDS:-900}
+  SOURCE_ROOT: ${SOURCE_ROOT:-/data/sources}
+  CLEANUP_SOURCE: ${CLEANUP_SOURCE:-true}
+  GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+  AOSP_MANIFEST_URL: ${AOSP_MANIFEST_URL:-https://android.googlesource.com/platform/manifest}
+  AOSP_BRANCH: ${AOSP_BRANCH:-android-latest-release}
+  AOSP_PROJECTS: ${AOSP_PROJECTS:-platform/frameworks/base,platform/frameworks/native,platform/system/core,platform/system/security}
+  AOSP_SYNC_JOBS: ${AOSP_SYNC_JOBS:-2}
+  AOSP_MIN_FREE_GB: ${AOSP_MIN_FREE_GB:-30}
+  AOSP_ALLOW_FULL_SYNC: ${AOSP_ALLOW_FULL_SYNC:-false}
+  WEB_CRAWL_MAX_PAGES: ${WEB_CRAWL_MAX_PAGES:-20}
+  WEB_CRAWL_DELAY: ${WEB_CRAWL_DELAY:-0.5}
+  WEB_CRAWL_TIMEOUT: ${WEB_CRAWL_TIMEOUT:-15}
+  ARXIV_MAX_RESULTS: ${ARXIV_MAX_RESULTS:-5}
+  ARXIV_MAX_PDF_MB: ${ARXIV_MAX_PDF_MB:-40}
+  ARXIV_MAX_PAGES: ${ARXIV_MAX_PAGES:-200}
+  ARXIV_DELAY: ${ARXIV_DELAY:-3.0}
+  ARXIV_TIMEOUT: ${ARXIV_TIMEOUT:-30}
+  GIT_TERMINAL_PROMPT: "0"
+
+x-code-search-defaults: &code-search-defaults
+  build:
+    context: .
+    dockerfile: Dockerfile
+  environment: *code-search-environment
+  volumes:
+    - code_search_data:/data
+  depends_on:
+    postgres:
+      condition: service_healthy
+  restart: unless-stopped
+
 services:
   # Coco Server and its Easysearch runtime stay together in the image already
   # documented by this repository. Set COCO_IMAGE to use a different Coco build.
@@ -8,6 +64,8 @@ services:
     restart: unless-stopped
     environment:
       EASYSEARCH_INITIAL_ADMIN_PASSWORD: ${EASYSEARCH_INITIAL_ADMIN_PASSWORD:-}
+      COCO_CODE_SEARCH_URL: http://code-search:8000
+      COCO_CODE_SEARCH_API_KEY: ${API_KEY:?Set API_KEY in .env}
       WEB_BINDING: 0.0.0.0:9000
       API_BINDING: 0.0.0.0:2900
     volumes:
@@ -50,49 +108,16 @@ services:
       - qdrant_data:/qdrant/storage
 
   code-search:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    restart: unless-stopped
-    environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-code_search}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-code_search}
-      API_KEY: ${API_KEY:?Set API_KEY in .env}
-      VOYAGE_API_KEY: ${VOYAGE_API_KEY:?Set VOYAGE_API_KEY in .env}
-      VOYAGE_BASE_URL: ${VOYAGE_BASE_URL:-https://api.voyageai.com/v1}
-      ROOT_PATH: ${CODE_SEARCH_ROOT_PATH:-}
-      VECTOR_STORE: ${VECTOR_STORE:-pgvector}
-      QDRANT_URL: http://qdrant:6333
-      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
-      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-code_chunks}
-      EMBEDDING_DIM: ${EMBEDDING_DIM:-512}
-      VOYAGE_MODEL: ${VOYAGE_MODEL:-voyage-3.5}
-      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-16}
-      SOURCE_ROOT: ${SOURCE_ROOT:-/data/sources}
-      CLEANUP_SOURCE: ${CLEANUP_SOURCE:-true}
-      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
-      AOSP_MANIFEST_URL: ${AOSP_MANIFEST_URL:-https://android.googlesource.com/platform/manifest}
-      AOSP_BRANCH: ${AOSP_BRANCH:-android-latest-release}
-      AOSP_PROJECTS: ${AOSP_PROJECTS:-platform/frameworks/base,platform/frameworks/native,platform/system/core,platform/system/security}
-      AOSP_SYNC_JOBS: ${AOSP_SYNC_JOBS:-2}
-      AOSP_MIN_FREE_GB: ${AOSP_MIN_FREE_GB:-30}
-      AOSP_ALLOW_FULL_SYNC: ${AOSP_ALLOW_FULL_SYNC:-false}
-      WEB_CRAWL_MAX_PAGES: ${WEB_CRAWL_MAX_PAGES:-20}
-      WEB_CRAWL_DELAY: ${WEB_CRAWL_DELAY:-0.5}
-      WEB_CRAWL_TIMEOUT: ${WEB_CRAWL_TIMEOUT:-15}
-      ARXIV_MAX_RESULTS: ${ARXIV_MAX_RESULTS:-5}
-      ARXIV_MAX_PDF_MB: ${ARXIV_MAX_PDF_MB:-40}
-      ARXIV_MAX_PAGES: ${ARXIV_MAX_PAGES:-200}
-      ARXIV_DELAY: ${ARXIV_DELAY:-3.0}
-      ARXIV_TIMEOUT: ${ARXIV_TIMEOUT:-30}
-      GIT_TERMINAL_PROMPT: "0"
-    volumes:
-      - code_search_data:/data
-    depends_on:
-      postgres:
-        condition: service_healthy
+    <<: *code-search-defaults
     # Coolify/Traefik routes to internal port 8000 through Domains.
     expose:
       - "8000"
+
+  # The API only enqueues work. This separate process owns execution and
+  # recovers abandoned leases after a crash or container restart.
+  code-search-worker:
+    <<: *code-search-defaults
+    command: ["code-search", "worker"]
 
 volumes:
   coco_data:

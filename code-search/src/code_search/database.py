@@ -95,20 +95,41 @@ class Database:
             CREATE TABLE IF NOT EXISTS ingestion_jobs (
                 id TEXT PRIMARY KEY,
                 kind TEXT NOT NULL,
+                payload JSONB NOT NULL DEFAULT '{}'::jsonb,
                 status TEXT NOT NULL DEFAULT 'queued',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 5,
                 error TEXT,
                 stats JSONB NOT NULL DEFAULT '{}'::jsonb,
+                next_attempt_at TIMESTAMPTZ,
+                lease_expires_at TIMESTAMPTZ,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                 started_at TIMESTAMPTZ,
                 finished_at TIMESTAMPTZ
             )
             """,
+            # CREATE TABLE IF NOT EXISTS does not migrate an existing job
+            # table. These additive alterations keep upgrades non-destructive.
+            "ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS payload JSONB NOT NULL DEFAULT '{}'::jsonb",
+            "ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 5",
+            "ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ",
+            "ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ",
+            "ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now()",
             "CREATE INDEX IF NOT EXISTS documents_source_idx ON documents(source_id)",
             "CREATE INDEX IF NOT EXISTS chunks_source_idx ON chunks(source_id)",
             "CREATE INDEX IF NOT EXISTS chunks_search_idx ON chunks USING GIN(search_vector)",
+            "CREATE INDEX IF NOT EXISTS ingestion_jobs_queue_idx ON ingestion_jobs(status, next_attempt_at, created_at)",
+            "CREATE INDEX IF NOT EXISTS ingestion_jobs_lease_idx ON ingestion_jobs(status, lease_expires_at)",
         ]
         with self.connection(register_pgvector=False) as conn:
-            # register_vector() queries pg_type, so create the extension first.
+            # app and worker can start simultaneously during the first deploy.
+            # Serialize schema changes so concurrent IF NOT EXISTS statements
+            # cannot race with one another.
+            conn.execute("SELECT pg_advisory_xact_lock(734921)")
+            # register_vector() inspects pg_type. Create the extension first,
+            # then register it before executing any statement that uses vector values.
             conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
             register_vector(conn)
             for statement in statements:
@@ -388,19 +409,162 @@ class Database:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def create_job(self, job_id: str, kind: str) -> None:
+    def create_job(
+        self,
+        job_id: str,
+        kind: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        max_attempts: int = 5,
+    ) -> None:
         with self.connection() as conn:
             conn.execute(
-                "INSERT INTO ingestion_jobs (id, kind) VALUES (%s, %s)",
-                (job_id, kind),
+                """
+                INSERT INTO ingestion_jobs (id, kind, payload, max_attempts, next_attempt_at)
+                VALUES (%s, %s, %s::jsonb, %s, now())
+                ON CONFLICT (id) DO NOTHING
+                """,
+                (job_id, kind, Jsonb(payload or {}), max(1, max_attempts)),
             )
 
+    def claim_next_job(self, *, lease_seconds: float = 900) -> dict[str, Any] | None:
+        """Atomically claim one due job or one abandoned worker lease."""
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                WITH next_job AS (
+                    SELECT id
+                    FROM ingestion_jobs
+                    WHERE (
+                        status = 'queued'
+                        AND (next_attempt_at IS NULL OR next_attempt_at <= now())
+                    ) OR (
+                        status = 'running'
+                        AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+                    )
+                    ORDER BY created_at, id
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                )
+                UPDATE ingestion_jobs AS job
+                SET status = 'running',
+                    attempts = job.attempts + 1,
+                    started_at = COALESCE(job.started_at, now()),
+                    finished_at = NULL,
+                    error = NULL,
+                    lease_expires_at = now() + (%s * interval '1 second'),
+                    updated_at = now()
+                FROM next_job
+                WHERE job.id = next_job.id
+                RETURNING job.*
+                """,
+                (max(1.0, lease_seconds),),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def heartbeat_job(self, job_id: str, *, lease_seconds: float = 900) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                """
+                UPDATE ingestion_jobs
+                SET lease_expires_at = now() + (%s * interval '1 second'), updated_at = now()
+                WHERE id = %s AND status = 'running'
+                """,
+                (max(1.0, lease_seconds), job_id),
+            )
+
+    def succeed_job(self, job_id: str, stats: dict[str, int] | None = None) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                """
+                UPDATE ingestion_jobs
+                SET status = 'succeeded', stats = %s, error = NULL,
+                    finished_at = now(), next_attempt_at = NULL,
+                    lease_expires_at = NULL, updated_at = now()
+                WHERE id = %s AND status = 'running'
+                """,
+                (Jsonb(stats or {}), job_id),
+            )
+
+    def fail_job(
+        self,
+        job_id: str,
+        error: str,
+        *,
+        retry_delay: float | None = None,
+    ) -> None:
+        """Mark a job failed, or requeue it with a persistent retry time."""
+        with self.connection() as conn:
+            if retry_delay is None:
+                conn.execute(
+                    """
+                    UPDATE ingestion_jobs
+                    SET status = 'failed', error = %s, finished_at = now(),
+                        next_attempt_at = NULL, lease_expires_at = NULL, updated_at = now()
+                    WHERE id = %s AND status = 'running'
+                    """,
+                    (error, job_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE ingestion_jobs
+                    SET status = 'queued', error = %s, finished_at = NULL,
+                        next_attempt_at = now() + (%s * interval '1 second'),
+                        lease_expires_at = NULL, updated_at = now()
+                    WHERE id = %s AND status = 'running'
+                    """,
+                    (error, max(0.0, retry_delay), job_id),
+                )
+
+    def retry_job(self, job_id: str) -> dict[str, Any] | None:
+        """Manually requeue a permanently failed job with a fresh attempt budget."""
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                UPDATE ingestion_jobs
+                SET status = 'queued', attempts = 0, error = NULL,
+                    next_attempt_at = now(), finished_at = NULL,
+                    lease_expires_at = NULL, updated_at = now()
+                WHERE id = %s AND status = 'failed'
+                RETURNING *
+                """,
+                (job_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_jobs(
+        self, *, status: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            if status:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM ingestion_jobs
+                    WHERE status = %s ORDER BY created_at DESC LIMIT %s
+                    """,
+                    (status, max(1, min(1000, limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM ingestion_jobs
+                    ORDER BY created_at DESC LIMIT %s
+                    """,
+                    (max(1, min(1000, limit)),),
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    # These two methods remain for callers of the original small job API.
+    # New workers use claim_next_job/succeed_job/fail_job instead.
     def start_job(self, job_id: str) -> None:
         with self.connection() as conn:
             conn.execute(
                 """
                 UPDATE ingestion_jobs
-                SET status = 'running', started_at = now(), finished_at = NULL, error = NULL
+                SET status = 'running', started_at = now(), finished_at = NULL,
+                    error = NULL, lease_expires_at = now() + interval '15 minutes',
+                    updated_at = now()
                 WHERE id = %s
                 """,
                 (job_id,),
@@ -418,7 +582,8 @@ class Database:
             conn.execute(
                 """
                 UPDATE ingestion_jobs
-                SET status = %s, stats = %s, error = %s, finished_at = now()
+                SET status = %s, stats = %s, error = %s, finished_at = now(),
+                    next_attempt_at = NULL, lease_expires_at = NULL, updated_at = now()
                 WHERE id = %s
                 """,
                 (status, Jsonb(stats or {}), error, job_id),

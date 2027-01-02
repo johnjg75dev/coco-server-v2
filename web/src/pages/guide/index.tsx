@@ -1,39 +1,15 @@
-import { getPaletteColorByNumber, mixColor } from '@sa/color';
-
 import bgZH from '@/assets/svg-icon/guide-zh.svg';
 import bg from '@/assets/svg-icon/guide.svg';
 import { getLocale } from '@/store/slice/app';
-import { getDarkMode, getThemeSettings } from '@/store/slice/theme';
+import { getDarkMode } from '@/store/slice/theme';
 
 import Guide from './modules/Guide';
-import { localStg } from '@/utils/storage';
-
-const COLOR_WHITE = '#ffffff';
-
-function useBgColor() {
-  const darkMode = useAppSelector(getDarkMode);
-  const { themeColor } = useAppSelector(getThemeSettings);
-
-  const bgThemeColor = darkMode ? getPaletteColorByNumber(themeColor, 600) : themeColor;
-  const ratio = darkMode ? 0.5 : 0.2;
-  const bgColor = mixColor(COLOR_WHITE, themeColor, ratio);
-
-  return {
-    bgColor,
-    bgThemeColor
-  };
-}
 
 export function Component() {
-  const { bgThemeColor } = useBgColor();
   const locale = useAppSelector(getLocale);
   const darkMode = useAppSelector(getDarkMode);
 
   const backgroundImage = locale === 'zh-CN' ? bgZH : bg;
-
-  useEffect(() => {
-    localStg.set('defaultModelGuide', 'true')
-  }, []);
 
   return (
     <div

@@ -33,6 +33,9 @@ type ModelId struct {
 	ProviderID string `config:"provider_id" json:"provider_id,omitempty"`
 	// Model ID
 	ID string `config:"id" json:"id,omitempty"`
+	// Dimension optionally records the embedding output size. Existing
+	// references leave it zero and use provider metadata/the legacy default.
+	Dimension int `config:"dimension" json:"dimension,omitempty"`
 }
 
 // Settings under the "Default Model" tab.

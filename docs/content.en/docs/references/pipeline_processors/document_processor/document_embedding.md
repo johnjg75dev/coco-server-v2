@@ -14,12 +14,19 @@ A configured embedding model provider is required. Set `model_provider` and
 `model` in the processor config, or configure a default embedding model in the
 application settings.
 
-The processor always produces vectors with a fixed dimension of `1024`, which
-is the only dimension supported by Coco semantic search. For OpenAI-compatible
-providers the processor requests `1024` dimensions from the API automatically.
-For other providers, such as Ollama, the configured model itself must output
-`1024`-dimensional vectors; otherwise the document is passed through without
-embeddings and its chunks will not appear in semantic search results.
+The processor uses the resolved embedding model's supported dimension. When
+provider metadata is unavailable, it retains Coco's backward-compatible default
+of `1024`. For OpenAI-compatible providers the processor requests that dimension
+from the API automatically. For other providers, such as Ollama, the configured
+model itself must output the requested number of dimensions; otherwise the
+document is passed through without embeddings and its chunks will not appear in
+semantic search results.
+
+Coco supports vector fields with dimensions `128`, `256`, `384`, `512`, `768`,
+`1024`, `1536`, `2048`, `2560`, and `4096`, subject to model-specific limits.
+EmbeddingGemma 2 supports `128`, `256`, `512`, and native `768` outputs. After
+changing an embedding model or its dimension, reindex existing documents before
+relying on semantic or hybrid search.
 
 ### Configuration
 

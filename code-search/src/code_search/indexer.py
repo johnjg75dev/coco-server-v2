@@ -12,7 +12,7 @@ from .chunking import (
     read_text_file,
 )
 from .database import Database
-from .embeddings import VoyageEmbedder
+from .embeddings import Embedder
 from .models import ChunkRecord, DocumentRecord, IngestionStats, stable_uuid
 from .vector_store import PostgresVectorStore, QdrantVectorStore
 
@@ -25,7 +25,7 @@ class Indexer:
         *,
         db: Database,
         store: PostgresVectorStore | QdrantVectorStore,
-        embedder: VoyageEmbedder,
+        embedder: Embedder,
         source_id: str,
         source_type: str,
         source_name: str,

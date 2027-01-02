@@ -1,23 +1,26 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import hmac
-import os
+import io
+import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
-from .config import Settings, load_settings
+from .config import DEFAULT_LOCAL_MODEL, Settings, load_settings
 from .database import Database
-from .embeddings import EmbeddingError
-from .ingestion import IngestionService
+from .embeddings import EmbeddingError, LocalEmbeddingGemma2, LocalSentenceTransformer
+from .model_catalog import DEFAULT_MODEL_DIMENSIONS, catalog_payload, is_model_dimension_supported
 from .search import SearchService
 from .vector_store import build_vector_store
+from .worker import redact_error
 
 
 class GithubIngestRequest(BaseModel):
@@ -52,6 +55,40 @@ class ArxivIngestRequest(BaseModel):
         return self
 
 
+class OpenAIEmbeddingRequest(BaseModel):
+    """OpenAI-compatible request used by Coco Server's embedding client."""
+
+    model: str
+    input: str | list[str]
+    dimensions: int | None = Field(default=None, gt=0, le=4096)
+    encoding_format: str | None = None
+
+    @model_validator(mode="after")
+    def validate_input(self):
+        inputs = [self.input] if isinstance(self.input, str) else self.input
+        if not inputs or any(not isinstance(text, str) or not text.strip() for text in inputs):
+            raise ValueError("Provide one or more non-empty text inputs")
+        if len(inputs) > 100:
+            raise ValueError("A maximum of 100 inputs is allowed per request")
+        return self
+
+
+class EmbeddingRequest(BaseModel):
+    """Text and/or a base64 image (a data URL is also accepted)."""
+
+    text: str | None = None
+    image: str | None = None
+    input_type: Literal["document", "query"] = "document"
+
+    @model_validator(mode="after")
+    def validate_input(self):
+        if self.text is None and self.image is None:
+            raise ValueError("Provide text, image, or both")
+        if self.text is not None and not self.text.strip() and self.image is None:
+            raise ValueError("Text cannot be empty")
+        return self
+
+
 def _database(settings: Settings) -> Database:
     return Database(
         settings.database_url,
@@ -61,75 +98,29 @@ def _database(settings: Settings) -> Database:
 
 
 def _redacted_error(settings: Settings, exc: Exception) -> str:
-    message = str(exc)[-2000:]
-    secrets = [
-        settings.api_key,
-        settings.voyage_api_key,
-        settings.github_token,
-        settings.qdrant_api_key,
-        os.getenv("POSTGRES_PASSWORD", ""),
-        settings.database_url,
-    ]
-    for secret in secrets:
-        if secret:
-            message = message.replace(secret, "[redacted]")
-    return message
+    return redact_error(settings, exc)
 
 
 class JobRunner:
+    """Enqueue jobs durably; execution belongs to the separate worker process."""
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ingestion")
 
     def submit(self, kind: str, payload: dict[str, Any]) -> str:
         job_id = str(uuid.uuid4())
-        _database(self.settings).create_job(job_id, kind)
-        self.executor.submit(self._run, job_id, kind, payload)
+        _database(self.settings).create_job(
+            job_id,
+            kind,
+            payload,
+            max_attempts=self.settings.job_max_attempts,
+        )
         return job_id
 
-    def _run(self, job_id: str, kind: str, payload: dict[str, Any]) -> None:
-        db = _database(self.settings)
-        service: IngestionService | None = None
-        try:
-            db.start_job(job_id)
-            service = IngestionService(self.settings)
-            service.initialize()
-            if kind == "github":
-                stats = service.ingest_github(payload["repo"], payload.get("ref", "main"))
-            elif kind == "aosp":
-                stats = service.ingest_aosp(
-                    branch=payload.get("branch"),
-                    projects=payload.get("projects"),
-                    manifest_url=payload.get("manifest_url"),
-                    allow_full=payload.get("allow_full"),
-                )
-            elif kind == "website":
-                stats = service.ingest_site(payload["url"], max_pages=payload.get("max_pages"))
-            elif kind == "arxiv":
-                stats = service.ingest_arxiv(
-                    paper_ids=payload.get("paper_ids"),
-                    query=payload.get("query"),
-                    max_results=payload.get("max_results"),
-                    include_pdf=payload.get("include_pdf", True),
-                )
-            else:
-                raise ValueError(f"Unknown ingestion kind: {kind}")
-            db.finish_job(job_id, status="succeeded", stats=stats)
-        except Exception as exc:
-            try:
-                db.finish_job(
-                    job_id,
-                    status="failed",
-                    error=_redacted_error(self.settings, exc),
-                )
-            except Exception:
-                pass
-        finally:
-            if service is not None:
-                service.close()
-
     def close(self) -> None:
-        self.executor.shutdown(wait=False)
+        # Kept for the application lifespan interface. There is no in-memory
+        # executor to drain because Postgres owns the queued work.
+        return None
 
 
 def authorize(request: Request) -> None:
@@ -152,6 +143,43 @@ def _status_url(request: Request, job_id: str) -> str:
     return f"{root_path}/api/jobs/{job_id}"
 
 
+_local_embedder_lock = threading.Lock()
+_local_embedders: dict[tuple[str, int], LocalEmbeddingGemma2] = {}
+
+
+def _local_embedder(settings: Settings, model: str, dimension: int) -> LocalEmbeddingGemma2:
+    key = (model, dimension)
+    with _local_embedder_lock:
+        embedder = _local_embedders.get(key)
+        if embedder is None:
+            # Keep memory bounded when a deployment tries several models. The
+            # least recently used entry is closed without unloading the model
+            # weights from disk; Sentence Transformers will reload them on use.
+            if len(_local_embedders) >= 4:
+                oldest_key = next(iter(_local_embedders))
+                oldest = _local_embedders.pop(oldest_key)
+                oldest.close()
+            embedder_class = (
+                LocalEmbeddingGemma2
+                if model == DEFAULT_LOCAL_MODEL
+                else LocalSentenceTransformer
+            )
+            embedder = embedder_class(
+                model=model,
+                dimension=dimension,
+                batch_size=settings.embedding_batch_size,
+                cache_dir=settings.embedding_cache_dir,
+                device=settings.embedding_device,
+                multimodal=settings.embedding_multimodal,
+            )
+            _local_embedders[key] = embedder
+        else:
+            # dict preserves insertion order; move a reused entry to the end.
+            _local_embedders.pop(key)
+            _local_embedders[key] = embedder
+        return embedder
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = load_settings()
@@ -171,6 +199,10 @@ async def lifespan(app: FastAPI):
     finally:
         app.state.job_runner.close()
         search.close()
+        with _local_embedder_lock:
+            for embedder in _local_embedders.values():
+                embedder.close()
+            _local_embedders.clear()
 
 
 # ROOT_PATH is applied by the code_search.server entrypoint through Uvicorn.
@@ -195,10 +227,12 @@ def health(request: Request):
                 "detail": _redacted_error(request.app.state.settings, exc)[-500:],
             },
         )
+    settings = request.app.state.settings
     return {
         "status": "ok",
-        "vector_store": request.app.state.settings.vector_store,
-        "embedding_model": request.app.state.settings.voyage_model,
+        "vector_store": settings.vector_store,
+        "embedding_provider": settings.embedding_provider,
+        "embedding_model": settings.selected_embedding_model,
     }
 
 
@@ -231,12 +265,34 @@ def ingest_arxiv(request: Request, body: ArxivIngestRequest):
     return {"job_id": job_id, "status_url": _status_url(request, job_id)}
 
 
+@app.get("/api/jobs", dependencies=[Depends(authorize)])
+def list_jobs(
+    request: Request,
+    status: str | None = Query(
+        None, pattern="^(queued|running|succeeded|failed)$"
+    ),
+    limit: int = Query(100, ge=1, le=1000),
+):
+    return _database(request.app.state.settings).list_jobs(status=status, limit=limit)
+
+
 @app.get("/api/jobs/{job_id}", dependencies=[Depends(authorize)])
 def get_job(request: Request, job_id: str):
     job = _database(request.app.state.settings).get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
     return job
+
+
+@app.post("/api/jobs/{job_id}/retry", dependencies=[Depends(authorize)])
+def retry_job(request: Request, job_id: str):
+    db = _database(request.app.state.settings)
+    job = db.retry_job(job_id)
+    if job is not None:
+        return job
+    if db.get_job(job_id) is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    raise HTTPException(status_code=409, detail="Only failed jobs can be retried")
 
 
 @app.get("/api/sources", dependencies=[Depends(authorize)])
@@ -258,6 +314,68 @@ def delete_source(request: Request, source_id: str):
     return None
 
 
+def _decode_image(value: str):
+    """Decode a bounded base64/data-URL image without writing it to disk."""
+    if len(value) > 15 * 1024 * 1024:
+        raise ValueError("Image exceeds the 10 MB decoded-size limit")
+    if value.startswith("data:"):
+        header, separator, value = value.partition(",")
+        if not separator or ";base64" not in header:
+            raise ValueError("Image data URL must contain base64 data")
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Image must be valid base64") from exc
+    if not raw:
+        raise ValueError("Image cannot be empty")
+    if len(raw) > 10 * 1024 * 1024:
+        raise ValueError("Image exceeds the 10 MB limit")
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as image:
+            image.load()
+            return image.convert("RGB")
+    except Exception as exc:
+        raise ValueError(f"Invalid or unsupported image: {str(exc)[-200:]}") from exc
+
+
+@app.post("/api/embeddings", dependencies=[Depends(authorize)])
+def embed(request: Request, body: EmbeddingRequest):
+    settings = request.app.state.settings
+    embedder = request.app.state.search.embedder
+    try:
+        if body.image is None:
+            vector = embedder.embed([body.text or ""], input_type=body.input_type)[0]
+        else:
+            if settings.embedding_provider != "local":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Image embeddings require EMBEDDING_PROVIDER=local",
+                )
+            if not settings.embedding_multimodal:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Image embeddings require LOCAL_EMBEDDING_MULTIMODAL=true",
+                )
+            image = _decode_image(body.image)
+            if hasattr(embedder, "embed_image"):
+                vector = embedder.embed_image(image, text=body.text)
+            else:
+                raise HTTPException(status_code=400, detail="Image embeddings are unavailable")
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except EmbeddingError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {
+        "model": settings.selected_embedding_model,
+        "dimension": settings.embedding_dim,
+        "embedding": vector,
+    }
+
+
 @app.get("/api/search", dependencies=[Depends(authorize)])
 def search(
     request: Request,
@@ -277,13 +395,80 @@ def search(
     return {"query": q, "mode": mode, "results": results}
 
 
+@app.post("/v1/embeddings", dependencies=[Depends(authorize)])
+def openai_embeddings(request: Request, body: OpenAIEmbeddingRequest):
+    """Run a local SentenceTransformer with an OpenAI-compatible response."""
+    if body.encoding_format not in {None, "float"}:
+        raise HTTPException(status_code=400, detail="Only float embeddings are supported")
+    settings = request.app.state.settings
+    if settings.embedding_provider != "local":
+        raise HTTPException(
+            status_code=400,
+            detail="OpenAI-compatible embeddings are only available with EMBEDDING_PROVIDER=local",
+        )
+    dimension = body.dimensions
+    if dimension is None:
+        # A request may name a different local model from the service's
+        # configured default. Use its catalog dimension when one is known;
+        # unknown Hub models retain the configured service default.
+        dimension = DEFAULT_MODEL_DIMENSIONS.get(body.model, settings.embedding_dim)
+    if not is_model_dimension_supported(body.model, dimension):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Model {body.model} does not support {dimension}-dimensional embeddings",
+        )
+    inputs = [body.input] if isinstance(body.input, str) else body.input
+    embedder = _local_embedder(settings, body.model, dimension)
+    try:
+        vectors = embedder.embed(inputs)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except EmbeddingError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    token_count = sum(len(text.split()) for text in inputs)
+    return {
+        "object": "list",
+        "data": [
+            {"object": "embedding", "index": index, "embedding": vector}
+            for index, vector in enumerate(vectors)
+        ],
+        "model": body.model,
+        "usage": {"prompt_tokens": token_count, "total_tokens": token_count},
+    }
+
+
+@app.get("/api/embedding-models")
+def embedding_models(
+    request: Request,
+    limit: int = Query(200, ge=1, le=1000),
+    online: bool = Query(False),
+):
+    """List local Sentence Transformers options without loading model weights.
+
+    This metadata endpoint is intentionally public so the Coco Server's
+    first-start setup page can display choices before an administrator has
+    logged in. It never returns model weights, credentials, or inference data.
+    """
+    settings = request.app.state.settings
+    return catalog_payload(
+        limit=limit,
+        online=online,
+        cache_dir=settings.embedding_cache_dir,
+    )
+
+
 @app.get("/api/config", dependencies=[Depends(authorize)])
 def config(request: Request):
     settings = request.app.state.settings
     return {
         "vector_store": settings.vector_store,
-        "embedding_model": settings.voyage_model,
+        "embedding_provider": settings.embedding_provider,
+        "embedding_model": settings.selected_embedding_model,
         "embedding_dim": settings.embedding_dim,
+        "job_poll_interval": settings.job_poll_interval,
+        "job_retry_interval": settings.job_retry_interval,
+        "job_max_attempts": settings.job_max_attempts,
         "aosp_branch": settings.aosp_branch,
         "aosp_projects": list(settings.aosp_projects),
     }

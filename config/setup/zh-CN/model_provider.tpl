@@ -374,3 +374,26 @@ POST $[[SETUP_INDEX_PREFIX]]model-provider$[[SETUP_SCHEMA_VER]]/$[[SETUP_DOC_TYP
   "builtin": true,
   "description": "Cohere 提供先进的自然语言理解、生成与语义嵌入模型 API（如 Command-R 系列与 Embed v3 系列），可广泛应用于问答、推理、知识检索 (RAG)、多语言文本向量化等场景，具备企业级性能、稳定性与高性价比优势。"
 }
+
+POST $[[SETUP_INDEX_PREFIX]]model-provider$[[SETUP_SCHEMA_VER]]/$[[SETUP_DOC_TYPE]]/sentence-transformers
+{
+ "_system": {
+            "owner_id": "$[[SETUP_OWNER_ID]]"
+          },
+  "id": "sentence-transformers",
+  "name": "Sentence Transformers (local)",
+  "api_key": "$[[SETUP_SENTENCE_TRANSFORMERS_API_KEY]]",
+  "api_type": "openai",
+  "base_url": "$[[SETUP_SENTENCE_TRANSFORMERS_ENDPOINT]]",
+  "icon": "font_openai",
+  "models": [
+    {"name": "sentence-transformers/all-MiniLM-L6-v2", "type": "embedding", "dimension": 384},
+    {"name": "sentence-transformers/all-mpnet-base-v2", "type": "embedding", "dimension": 768},
+    {"name": "sentence-transformers/multi-qa-MiniLM-L6-cos-v1", "type": "embedding", "dimension": 384},
+    {"name": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2", "type": "embedding", "dimension": 384},
+    {"name": "google/embeddinggemma-2", "type": "embedding", "dimension": 512}
+  ],
+  "enabled": true,
+  "builtin": true,
+  "description": "使用 Sentence Transformers 在本地运行密集嵌入模型。模型首次使用时缓存到本地，无需托管嵌入 API。"
+}

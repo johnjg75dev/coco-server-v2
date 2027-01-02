@@ -1,8 +1,8 @@
-import { Button, Col, Form, Input, Modal, Row, Select, Steps, Switch, Tooltip } from 'antd';
+import { Button, Col, Form, Input, InputNumber, Modal, Row, Select, Steps, Switch, Tooltip } from 'antd';
 
 import { useLoading } from '@sa/hooks';
 import { setupModel } from '@/service/api/guide';
-import { FormInstance } from 'antd/lib';
+import type { FormInstance } from 'antd/lib';
 import { searchModelPovider } from '@/service/api/model-provider';
 import { formatESSearchResult } from '@/service/request/es';
 import { getUUID } from '@/utils/common';
@@ -12,10 +12,10 @@ import { localStg } from '@/utils/storage';
 import { fetchSettings } from '@/service/api/server';
 import { setDefaultModel } from '@/store/slice/server';
 
-const CUSTOM_PROVIDER_ID = getUUID()
-const CUSTOM_MODEL_ID = getUUID()
+export const CUSTOM_PROVIDER_ID = getUUID()
+export const CUSTOM_MODEL_ID = getUUID()
 
-const ModelForm = memo(({ form, name, modelProviderList, apiTokenCache }: { form: FormInstance, name: string, modelProviderList: any[], apiTokenCache: React.MutableRefObject<Record<string, string>> }) => {
+export const ModelForm = memo(({ form, name, modelProviderList, apiTokenCache, allowCustom = false, apiTokenRequired = true }: { form: FormInstance, name: string, modelProviderList: any[], apiTokenCache: React.MutableRefObject<Record<string, string>>, allowCustom?: boolean, apiTokenRequired?: boolean }) => {
   const formItemClassNames = '[&_.ant-input]:!leading-24px [&_.ant-input]:!text-14px [&_.ant-select-content]:!text-14px m-b-24px [&_label]:!color-[var(--ant-color-text-secondary)]';
   const { defaultRequiredRule } = useFormRules();
   const { t } = useTranslation();
@@ -23,7 +23,7 @@ const ModelForm = memo(({ form, name, modelProviderList, apiTokenCache }: { form
   const { hasAuth } = useAuth()
 
   const permissions = {
-    createModelProvider: hasAuth('coco#model_provider/create'),
+    createModelProvider: hasAuth('coco#model_provider/create') || allowCustom,
   }
 
   const modelProviderID = Form.useWatch([name, 'model_provider', 'id'], form);
@@ -33,9 +33,21 @@ const ModelForm = memo(({ form, name, modelProviderList, apiTokenCache }: { form
     return modelProviderList.find((item) => item.id === modelProviderID)
   }, [modelProviderList, modelProviderID])
 
+  const cacheApiToken = (providerID: string | undefined, token: unknown) => {
+    if (!providerID || providerID === CUSTOM_PROVIDER_ID) return;
+    if (typeof token === 'string' && token) {
+      apiTokenCache.current[providerID] = token;
+    } else {
+      Reflect.deleteProperty(apiTokenCache.current, providerID);
+    }
+  };
+
   const handleProviderChange = (value: string) => {
-    // Reset model fields when provider changes
-    form.resetFields([[name, 'model_id'], [name, 'model', 'id']]);
+    // Preserve the token for the provider being left before resetting the
+    // model definition. A stale nested model.id must not be sent for a new
+    // catalog selection (especially for the local provider).
+    cacheApiToken(modelProviderID, form.getFieldValue([name, 'api_token']));
+    form.resetFields([[name, 'model_id'], [name, 'model'], [name, 'dimension']]);
     // Handle api_token: use cache or clear
     if (value !== CUSTOM_PROVIDER_ID && apiTokenCache.current[value]) {
       form.setFieldValue([name, 'api_token'], apiTokenCache.current[value]);
@@ -118,6 +130,9 @@ const ModelForm = memo(({ form, name, modelProviderList, apiTokenCache }: { form
               >
                 <Select
                   size="large"
+                  onChange={() => {
+                    form.resetFields([[name, 'model'], [name, 'dimension']]);
+                  }}
                   options={(modelProvider?.models || [])
                     .filter((item: any) => item.type === name)
                     .map((item: any) => ({ label: item.name, value: item.name }))
@@ -166,6 +181,27 @@ const ModelForm = memo(({ form, name, modelProviderList, apiTokenCache }: { form
           </>
         ) : null
       }
+      {name === 'embedding' ? (
+        <Form.Item
+          className={formItemClassNames}
+          label={t('page.guide.labels.dimension')}
+          extra={t('page.guide.labels.dimensionHint')}
+          name={[name, 'dimension']}
+          rules={[
+            {
+              validator: (_, value) => {
+                if (value === undefined || value === null || value === '') return Promise.resolve();
+                const dimensions = [128, 256, 384, 512, 768, 1024, 1536, 2048, 2560, 4096];
+                return dimensions.includes(Number(value))
+                  ? Promise.resolve()
+                  : Promise.reject(new Error(t('page.guide.labels.dimensionInvalid')));
+              }
+            }
+          ]}
+        >
+          <InputNumber className='w-full' min={1} max={4096} precision={0} placeholder='1024' />
+        </Form.Item>
+      ) : null}
       <div className='h-0 w-0 overflow-hidden'>
         <input type="text" />
       </div>
@@ -173,15 +209,23 @@ const ModelForm = memo(({ form, name, modelProviderList, apiTokenCache }: { form
         className={formItemClassNames}
         label={t(`page.guide.labels.apiSecret`)}
         name={[name, 'api_token']}
-        rules={[defaultRequiredRule]}
+        rules={apiTokenRequired ? [defaultRequiredRule] : []}
       >
-        <Input.Password size="large" />
+        <Input.Password
+          size="large"
+          onChange={(event) => {
+            cacheApiToken(
+              form.getFieldValue([name, 'model_provider', 'id']),
+              event.target.value
+            );
+          }}
+        />
       </Form.Item>
     </Form>
   )
 })
 
-const DefaultModel = memo(({ }: {}) => {
+const DefaultModel = memo(() => {
   const [form] = Form.useForm();
   const { t } = useTranslation();
   const { endLoading, loading, startLoading } = useLoading();
@@ -227,6 +271,40 @@ const DefaultModel = memo(({ }: {}) => {
     endLoading();
   }
 
+  const formatModelValues = (values: any, role: string) => {
+    if (!values) return values;
+    const { model_id, model, model_provider, ...rest } = values;
+    const { id, ...restProvider } = model_provider || {};
+    const outputProvider = id === CUSTOM_PROVIDER_ID
+      ? { ...restProvider, client_id: `${id}:${role}` }
+      : model_provider;
+    return {
+      ...rest,
+      model_provider: outputProvider,
+      ...(!model_id || model_id === CUSTOM_MODEL_ID ? { model } : { model_id })
+    };
+  }
+
+  const updateDefaultModel = async () => {
+    const res = await fetchSettings()
+    dispatch(setDefaultModel(res.data.default_model || {}))
+  }
+
+  const handleSubmit = async (values: any) => {
+    const body = {} as any;
+    Object.keys(values).forEach((key) => {
+      body[`${key}_model`] = formatModelValues(values[key], key)
+    })
+    startLoading();
+    const { error } = await setupModel(body);
+    endLoading();
+    if (!error) {
+      await updateDefaultModel();
+      return true;
+    }
+    return false;
+  };
+
   const onStepChange = async (current: number) => {
     if (current > step) {
       const values = await form.validateFields();
@@ -241,37 +319,6 @@ const DefaultModel = memo(({ }: {}) => {
     } else {
       setStep(current);
     }
-  }
-
-  const formatModelValues = (values: any) => {
-    if (!values) return values;
-    const { model_id, model, model_provider, ...rest } = values;
-    const { id, ...restProvider } = model_provider || {};
-    return {
-      ...rest,
-      model_provider: id === CUSTOM_PROVIDER_ID ? restProvider : model_provider,
-      ...(!model_id || model_id === CUSTOM_MODEL_ID ? { model } : { model_id })
-    };
-  }
-
-  const handleSubmit = async (values: any) => {
-    const body = {} as any;
-    Object.keys(values).forEach((key) => {
-      body[`${key}_model`] = formatModelValues(values[key])
-    })
-    startLoading();
-    const { error } = await setupModel(body);
-    endLoading();
-    if (!error) {
-      updateDefaultModel();
-      return true;
-    }
-    return false;
-  };
-
-  const updateDefaultModel = async () => {
-    const res = await fetchSettings()
-    dispatch(setDefaultModel(res.data.default_model || {}))
   }
 
   const onClose = () => {

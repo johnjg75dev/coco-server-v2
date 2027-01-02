@@ -20,6 +20,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# The default Docker image installs this extra. Keeping it optional makes the
+# lightweight test/development environment possible without downloading Torch.
+local = [
+  "sentence-transformers[image]>=6.1,<7",
+  "transformers>=5.0",
+  "torch>=2.6",
+  "pillow>=10",
+]
 test = ["pytest>=8,<9"]
 
 [project.scripts]

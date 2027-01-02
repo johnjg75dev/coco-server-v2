@@ -67,6 +67,13 @@ curl -XGET "http://localhost:9000/query/_search?query=quarterly+revenue&datasour
 curl -XGET "http://localhost:9000/query/_search?query=report&category=business&search_type=hybrid&size=20"
 ```
 
+Semantic and hybrid searches embed the query with the configured default
+embedding model and query the matching dimension-specific vector field directly.
+A `semantic_query_enricher` search pipeline is not required. The Easysearch k-NN
+plugin and the document vector mapping must still be available. Reindex documents
+after changing the embedding model or its output dimension so existing vectors
+use the same model and field as the query.
+
 ### Get Query Suggestions
 
 The suggestion API supports three modes based on the `tag` parameter.
