@@ -4,7 +4,7 @@ from typing import Any, Sequence
 
 from .config import Settings
 from .database import Database
-from .embeddings import VoyageEmbedder
+from .embeddings import Embedder, build_embedder
 from .vector_store import PostgresVectorStore, QdrantVectorStore, build_vector_store
 
 
@@ -66,7 +66,7 @@ class SearchService:
         settings: Settings,
         *,
         db: Database | None = None,
-        embedder: VoyageEmbedder | None = None,
+        embedder: Embedder | None = None,
         store: PostgresVectorStore | QdrantVectorStore | None = None,
     ) -> None:
         self.settings = settings
@@ -75,13 +75,7 @@ class SearchService:
             embedding_dim=settings.embedding_dim,
             create_hnsw=settings.vector_store == "pgvector",
         )
-        self.embedder = embedder or VoyageEmbedder(
-            settings.voyage_api_key,
-            model=settings.voyage_model,
-            dimension=settings.embedding_dim,
-            base_url=settings.voyage_base_url,
-            batch_size=settings.embedding_batch_size,
-        )
+        self.embedder = embedder or build_embedder(settings)
         self.store = store or build_vector_store(settings, self.db)
 
     def search(

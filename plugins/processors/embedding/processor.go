@@ -111,11 +111,9 @@ func (processor *DocumentEmbeddingProcessor) Process(ctx *pipeline.Context) erro
 		modified, errs := generateEmbedding(ctx.Context, &doc, processor.config)
 		/* Log out the corresponding state */
 		if len(errs) != 0 {
-			if modified {
-				log.Errorf("processor [%s] failed to generate embeddings for document [%s/%s] _partially_ due to error [%v]", processor.Name(), doc.Title, doc.ID, errs)
-			} else {
-				log.Errorf("processor [%s] failed to generate embeddings for document [%s/%s] due to error [%v]", processor.Name(), doc.Title, doc.ID, errs)
-			}
+			// generateEmbedding commits changes atomically. On error, modified is
+			// always false and the original message below is forwarded unchanged.
+			log.Errorf("processor [%s] failed to generate embeddings for document [%s/%s] due to error [%v]", processor.Name(), doc.Title, doc.ID, errs)
 		} else {
 			if modified {
 				log.Infof("processor [%s] embeddings of document [%s/%s] generated", processor.Name(), doc.Title, doc.ID)
@@ -157,15 +155,24 @@ func (processor *DocumentEmbeddingProcessor) Process(ctx *pipeline.Context) erro
 //
 // Return a bool value indicating if `document` gets modified or not.
 func generateEmbedding(ctx context.Context, document *core.Document, processorConfig *Config) (bool, []error) {
-	var modified bool
-	var finalErrs []error
-
-	embedder, err := getEmbedderClient(processorConfig)
+	embedder, dimension, err := getEmbedderClientWithDimension(processorConfig)
 	if err != nil {
 		return false, []error{err}
 	}
+	return generateEmbeddingWithClient(ctx, document, embedder, dimension)
+}
 
-	chunkGenerated, err := generateChunkEmbeddings(ctx, embedder, document.Chunks)
+// generateEmbeddingWithClient stages every vector on a copy of the document.
+// The caller's document is changed only if all chunk and AI-insights embeddings
+// succeed, so Process cannot persist a partially embedded document.
+func generateEmbeddingWithClient(ctx context.Context, document *core.Document, embedder embeddings.EmbedderClient, dimension int) (bool, []error) {
+	staged := *document
+	staged.Chunks = append([]core.DocumentChunk(nil), document.Chunks...)
+
+	var modified bool
+	var finalErrs []error
+
+	chunkGenerated, err := generateChunkEmbeddings(ctx, embedder, staged.Chunks, dimension)
 	if chunkGenerated {
 		modified = true
 	}
@@ -174,32 +181,50 @@ func generateEmbedding(ctx context.Context, document *core.Document, processorCo
 	}
 
 	// Generate embedding for document.AiInsights.Text
-	if document.AiInsights.Text != "" {
-		embedding, err := embedder.CreateEmbedding(ctx, []string{document.AiInsights.Text})
+	if staged.AiInsights.Text != "" {
+		embedding, err := embedder.CreateEmbedding(ctx, []string{staged.AiInsights.Text})
 		if err != nil {
 			finalErrs = append(finalErrs, err)
-		}
-		if len(embedding) > 0 {
-			if err := validateEmbeddingDimension(embedding[0], "ai_insights"); err != nil {
-				finalErrs = append(finalErrs, err)
-			} else {
-				document.AiInsights.Embedding.SetValue(embedding[0])
-				modified = true
-			}
+		} else if len(embedding) != 1 {
+			finalErrs = append(finalErrs, fmt.Errorf("embedding count mismatch for ai_insights: got %d vectors for 1 input", len(embedding)))
+		} else if err := validateEmbeddingDimension(embedding[0], "ai_insights", dimension); err != nil {
+			finalErrs = append(finalErrs, err)
+		} else {
+			staged.AiInsights.Embedding.SetValue(embedding[0])
+			modified = true
 		}
 	}
 
-	return modified, finalErrs
+	if len(finalErrs) != 0 {
+		return false, finalErrs
+	}
+	if modified {
+		if chunkGenerated {
+			document.Chunks = staged.Chunks
+		}
+		document.AiInsights = staged.AiInsights
+	}
+	return modified, nil
 }
 
 // generateChunkEmbeddings generates embeddings for document chunks.
 //
 // Return a bool value indicating if `chunks` get modified or not.
-func generateChunkEmbeddings(ctx context.Context, embedder embeddings.EmbedderClient, chunks []core.DocumentChunk) (bool, error) {
+func generateChunkEmbeddings(ctx context.Context, embedder embeddings.EmbedderClient, chunks []core.DocumentChunk, expectedDimensions ...int) (bool, error) {
+	dimension := core.RequiredEmbeddingDimension
+	if len(expectedDimensions) > 0 && expectedDimensions[0] > 0 {
+		dimension = expectedDimensions[0]
+	}
+	if !core.IsSupportedEmbeddingDimension(dimension) {
+		return false, fmt.Errorf("unsupported embedding dimension %d", dimension)
+	}
 	nChunks := len(chunks)
 	if nChunks == 0 {
 		return false, nil
 	}
+	// Stage writes as well: direct callers of this helper must not observe a
+	// prefix of successfully generated batches when a later batch fails.
+	staged := append([]core.DocumentChunk(nil), chunks...)
 
 	batchSize := 10
 	batch := make([]string, 0, batchSize)
@@ -211,7 +236,7 @@ func generateChunkEmbeddings(ctx context.Context, embedder embeddings.EmbedderCl
 			batchEnd = nChunks
 		}
 
-		for _, chunk := range chunks[batchStart:batchEnd] {
+		for _, chunk := range staged[batchStart:batchEnd] {
 			batch = append(batch, chunk.Text)
 		}
 
@@ -219,53 +244,79 @@ func generateChunkEmbeddings(ctx context.Context, embedder embeddings.EmbedderCl
 		if err != nil {
 			return false, errors.New(fmt.Sprintf("failed to generated embeddings due to error: %s", err))
 		}
+		if len(embeddings) != len(batch) {
+			return false, fmt.Errorf("embedding count mismatch: got %d vectors for %d inputs", len(embeddings), len(batch))
+		}
 
 		for relativeIdx, embedding := range embeddings {
 			idx := batchStart + relativeIdx
-			if err := validateEmbeddingDimension(embedding, "chunk"); err != nil {
+			if err := validateEmbeddingDimension(embedding, "chunk", dimension); err != nil {
 				return false, err
 			}
 			embeddingWrapper := core.Embedding{}
 			embeddingWrapper.SetValue(embedding)
-			chunks[idx].Embedding = embeddingWrapper
+			staged[idx].Embedding = embeddingWrapper
 		}
 	}
 
+	copy(chunks, staged)
 	return true, nil
 }
 
 // helper function to verify that an embedding vector has the dimension
 // required by Coco semantic search, so that documents with wrong-sized
 // vectors are rejected instead of being indexed silently.
-func validateEmbeddingDimension(embedding []float32, source string) error {
-	if len(embedding) != core.RequiredEmbeddingDimension {
-		return fmt.Errorf("embedding dimension mismatch for %s: got %d, want %d", source, len(embedding), core.RequiredEmbeddingDimension)
+func validateEmbeddingDimension(embedding []float32, source string, expectedDimensions ...int) error {
+	expected := core.RequiredEmbeddingDimension
+	if len(expectedDimensions) > 0 && expectedDimensions[0] > 0 {
+		expected = expectedDimensions[0]
+	}
+	if !core.IsSupportedEmbeddingDimension(expected) {
+		return fmt.Errorf("unsupported embedding dimension %d for %s", expected, source)
+	}
+	if len(embedding) != expected {
+		return fmt.Errorf("embedding dimension mismatch for %s: got %d, want %d", source, len(embedding), expected)
 	}
 	return nil
 }
 
 // According to the specified configuration, init the "EmbedderClient" and
-// return it.
+// return it. The wrapper preserves the original API for existing callers.
 func getEmbedderClient(cfg *Config) (embeddings.EmbedderClient, error) {
+	embedder, _, err := getEmbedderClientWithDimension(cfg)
+	return embedder, err
+}
+
+func getEmbedderClientWithDimension(cfg *Config) (embeddings.EmbedderClient, int, error) {
+	if cfg == nil {
+		return nil, 0, fmt.Errorf("embedding processor config is nil")
+	}
 	modelId := llmmodule.ResolveModel(core.LLMTypeEmbedding, &core.ModelId{ProviderID: cfg.ModelProviderID, ID: cfg.ModelName})
 	if modelId == nil {
-		return nil, fmt.Errorf("no embedding model configured: set model_provider/model in pipeline config or configure a default embedding model in settings")
+		return nil, 0, fmt.Errorf("no embedding model configured: set model_provider/model in pipeline config or configure a default embedding model in settings")
+	}
+	dimension, err := llmmodule.EmbeddingDimension(modelId)
+	if err != nil {
+		return nil, 0, err
 	}
 	provider, err := common.GetModelProvider(modelId.ProviderID)
 	if err != nil {
 		log.Error("failed to get model provider: ", err)
-		return nil, err
+		return nil, 0, err
+	}
+	if provider == nil {
+		return nil, 0, fmt.Errorf("model provider [%s] not found", modelId.ProviderID)
 	}
 
-	model := langchain.GetEmbeddingLLM(provider.BaseURL, provider.APIType, modelId.ID, provider.APIKey, core.RequiredEmbeddingDimension)
+	model := langchain.GetEmbeddingLLM(provider.BaseURL, provider.APIType, modelId.ID, provider.APIKey, dimension)
 	// Check if the LLM client supports embeddings
 	embedder, ok := model.(embeddings.EmbedderClient)
 
 	if !ok {
-		errorMsg := fmt.Sprintf("Model [%s/%s] does not support embeddings", cfg.ModelProviderID, cfg.ModelName)
+		errorMsg := fmt.Sprintf("Model [%s/%s] does not support embeddings", modelId.ProviderID, modelId.ID)
 		log.Error(errorMsg)
-		return nil, errors.New(errorMsg)
+		return nil, 0, errors.New(errorMsg)
 	}
 
-	return embedder, nil
+	return embedder, dimension, nil
 }

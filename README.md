@@ -91,6 +91,40 @@ For more details on Coco Server, visit:
 - [DeepWiki Coco App](https://deepwiki.com/infinilabs/coco-app)
 - [DeepWiki Coco Server](https://deepwiki.com/infinilabs/coco-server)
 
+## First-start model setup
+
+The first-start page combines administrator account creation with language,
+vision, and embedding model selection. It includes the built-in providers and a
+local **Sentence Transformers** provider. Selections are saved as model
+providers and default-model references; model sections can be left empty and
+configured later.
+
+To enable local embeddings, run the service in `code-search/` with
+`EMBEDDING_PROVIDER=local` (the default), and set these variables in the Coco
+Server environment:
+
+```dotenv
+# Use the service DNS name when Coco Server runs in another container.
+COCO_CODE_SEARCH_URL=http://127.0.0.1:8000
+# Must match API_KEY in the code-search service.
+COCO_CODE_SEARCH_API_KEY=replace-with-a-long-random-api-key
+```
+
+`COCO_CODE_SEARCH_URL` may include the `/v1` suffix. The setup catalog is public
+metadata only; stored provider credentials and the local service's internal
+address are never returned by that endpoint. When available, the catalog makes
+a bounded Hub refresh in addition to cached and offline Sentence Transformers
+models.
+
+The first local inference request downloads the selected model into the
+service's model cache. Real model inference requires the local Python
+dependencies and sufficient disk/memory; it is not performed by the setup page.
+EmbeddingGemma 2 supports 128, 256, 512, and native 768-dimensional outputs;
+other schema sizes are rejected for that model. Changing an embedding model or
+its vector dimension changes the vector field
+used by semantic and hybrid search. Reindex existing documents before relying
+on those search modes with the new model.
+
 ## Community
 
 Feel free to join the Discord server to discuss anything related to this project:

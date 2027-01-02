@@ -19,6 +19,11 @@ type Model struct {
 	Name string  `json:"name"`           // model ID / name
 	Type LLMType `json:"type,omitempty"` // LLMTypeLanguage, LLMTypeVision, LLMTypeEmbedding
 
+	// Dimension is the output vector size for embedding models. A zero value
+	// means that the provider did not publish dimension metadata; callers keep
+	// their backward-compatible default in that case.
+	Dimension int `json:"dimension,omitempty"`
+
 	// SupportReasoning reports whether this model is capable of reasoning mode.
 	// Only meaningful for language models (Type == LLMTypeLanguage).
 	SupportReasoning bool `json:"support_reasoning,omitempty"`
@@ -88,6 +93,14 @@ func (provider *ModelProvider) GetModel(name string) *Model {
 func (m *Model) Validate() error {
 	if m.SupportReasoning && m.Type != "" && m.Type != LLMTypeLanguage {
 		return fmt.Errorf("model %q: support_reasoning is only valid for language models", m.Name)
+	}
+	if m.Dimension != 0 {
+		if m.Type != LLMTypeEmbedding {
+			return fmt.Errorf("model %q: dimension is only valid for embedding models", m.Name)
+		}
+		if !IsSupportedEmbeddingDimensionForModel(m.Name, m.Dimension) {
+			return fmt.Errorf("model %q: unsupported embedding dimension %d", m.Name, m.Dimension)
+		}
 	}
 	return nil
 }

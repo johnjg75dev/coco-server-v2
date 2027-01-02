@@ -131,9 +131,9 @@ type AiInsights struct {
 	Embedding Embedding `json:"embedding" elastic_mapping:"embedding:{type:object}"`
 }
 
-// RequiredEmbeddingDimension is the only vector dimension that Coco semantic
-// search supports. The embedding processor must produce vectors of this size,
-// and the search DSL queries the matching EmbeddingXXX field.
+// RequiredEmbeddingDimension is the backward-compatible default vector size
+// used when no embedding model metadata is available. Models can publish a
+// different supported size; semantic search selects the matching field.
 const RequiredEmbeddingDimension = 1024
 
 // A `Embedding` stores a chunk's embedding.
@@ -163,6 +163,13 @@ type Embedding struct {
 // Set the actual value of this "Embedding"
 func (e *Embedding) SetValue(embedding []float32) {
 	dimension := len(embedding)
+	if !IsSupportedEmbeddingDimension(dimension) {
+		panic(fmt.Sprintf("embedding's dimension is invalid, we accept %v", SupportedEmbeddingDimensions))
+	}
+	// A document can be re-embedded with a different model. Keep only the
+	// newly generated vector; leaving an older dimension in place would make
+	// stale vectors visible to other search modes.
+	*e = Embedding{}
 	switch dimension {
 	case 128:
 		e.Embedding128 = embedding
@@ -192,6 +199,37 @@ func (e *Embedding) SetValue(embedding []float32) {
 // Embedding dimensions supported by us, it should be kept sync with the
 // "EmbeddingXxx" fields of struct Embedding
 var SupportedEmbeddingDimensions = []int32{128, 256, 384, 512, 768, 1024, 1536, 2048, 2560, 4096}
+
+// IsSupportedEmbeddingDimension reports whether the document schema has a
+// vector field for the requested size.
+func IsSupportedEmbeddingDimension(dimension int) bool {
+	for _, supported := range SupportedEmbeddingDimensions {
+		if int(supported) == dimension {
+			return true
+		}
+	}
+	return false
+}
+
+const EmbeddingGemma2ModelID = "google/embeddinggemma-2"
+
+// IsSupportedEmbeddingDimensionForModel checks both the Coco vector schema
+// and model-specific output support. EmbeddingGemma 2 has native 768-dimensional
+// output and Matryoshka truncation at 128, 256, and 512.
+func IsSupportedEmbeddingDimensionForModel(modelName string, dimension int) bool {
+	if !IsSupportedEmbeddingDimension(dimension) {
+		return false
+	}
+	if strings.TrimSpace(modelName) == EmbeddingGemma2ModelID {
+		switch dimension {
+		case 128, 256, 512, 768:
+			return true
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 // Range of a chunk.
 //

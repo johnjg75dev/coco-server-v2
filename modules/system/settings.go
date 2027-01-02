@@ -5,13 +5,17 @@
 package system
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 
 	log "github.com/cihub/seelog"
 	"golang.org/x/text/language"
 	"infini.sh/coco/core"
 	"infini.sh/coco/modules/common"
+	"infini.sh/coco/modules/llm"
 	httprouter "infini.sh/framework/core/api/router"
 	"infini.sh/framework/core/util"
 )
@@ -25,8 +29,28 @@ func (h *APIHandler) getServerSettings(w http.ResponseWriter, req *http.Request,
 }
 
 func (h *APIHandler) updateServerSettings(w http.ResponseWriter, req *http.Request, ps httprouter.Params) {
+	// Keep the raw default-model object as well as the typed config. The typed
+	// struct's omitempty tags would otherwise erase the distinction between an
+	// omitted field and an explicit null (which clears a saved model).
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		_ = log.Error(err)
+		h.WriteError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	_ = req.Body.Close()
+	req.Body = io.NopCloser(bytes.NewReader(body))
+
 	appConfig := core.Config{}
-	if err := h.DecodeJSON(req, &appConfig); err != nil {
+	if err := json.Unmarshal(body, &appConfig); err != nil {
+		_ = log.Error(err)
+		h.WriteError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	rawConfig := struct {
+		DefaultModel json.RawMessage `json:"default_model"`
+	}{}
+	if err := json.Unmarshal(body, &rawConfig); err != nil {
 		_ = log.Error(err)
 		h.WriteError(w, err.Error(), http.StatusBadRequest)
 		return
@@ -66,6 +90,10 @@ func (h *APIHandler) updateServerSettings(w http.ResponseWriter, req *http.Reque
 		oldAppConfig.SearchSettings = &searchSettings
 	}
 	if appConfig.DefaultModel != nil {
+		if err := validateEmbeddingModelType(appConfig.DefaultModel.EmbeddingModel, "embedding_model"); err != nil {
+			h.WriteError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		// validate that role-specific models are language models
 		for _, check := range []struct {
 			model *core.ModelId
@@ -82,9 +110,10 @@ func (h *APIHandler) updateServerSettings(w http.ResponseWriter, req *http.Reque
 			}
 		}
 
-		//merge settings
+		// Merge the raw object so explicit null values clear individual roles,
+		// while omitted roles retain their existing settings.
 		defaultModel := core.DefaultModel{}
-		err := mergeSettings(oldAppConfig.DefaultModel, appConfig.DefaultModel, &defaultModel)
+		err := mergeDefaultModelSettings(oldAppConfig.DefaultModel, rawConfig.DefaultModel, &defaultModel)
 		if err != nil {
 			_ = log.Error(err)
 			h.WriteError(w, err.Error(), http.StatusBadRequest)
@@ -114,6 +143,33 @@ func (h *APIHandler) updateServerSettings(w http.ResponseWriter, req *http.Reque
 	h.WriteAckOKJSON(w)
 }
 
+// validateEmbeddingModelType checks both the model role and its effective
+// vector size. The resolver applies provider metadata when the reference does
+// not carry an explicit dimension, so settings and first-start setup enforce
+// exactly the same model-specific rules.
+func validateEmbeddingModelType(modelId *core.ModelId, fieldName string) error {
+	if modelId == nil {
+		return nil
+	}
+	if modelId.ProviderID == "" || modelId.ID == "" {
+		return fmt.Errorf("%s: provider_id and id are required", fieldName)
+	}
+	provider, err := common.GetModelProvider(modelId.ProviderID)
+	if err != nil {
+		return fmt.Errorf("%s: provider %q: %w", fieldName, modelId.ProviderID, err)
+	}
+	if provider == nil {
+		return fmt.Errorf("%s: provider %q not found", fieldName, modelId.ProviderID)
+	}
+	if model := provider.GetModel(modelId.ID); model != nil && model.Type != "" && model.Type != core.LLMTypeEmbedding {
+		return fmt.Errorf("%s: model %q must be an embedding model, got %q", fieldName, modelId.ID, model.Type)
+	}
+	if _, err := llm.EmbeddingDimension(modelId); err != nil {
+		return fmt.Errorf("%s: %w", fieldName, err)
+	}
+	return nil
+}
+
 // validateLanguageModelType checks that the given model (if specified) resolves
 // to a language model. Vision and embedding models are rejected.
 func validateLanguageModelType(modelId *core.ModelId, fieldName string) error {
@@ -139,11 +195,34 @@ func mergeSettings(old, new, merged interface{}) error {
 	newSettings := util.MapStr{}
 	buf := util.MustToJSONBytes(new)
 	util.MustFromJSONBytes(buf, &newSettings)
-	buf = util.MustToJSONBytes(old)
+	return mergeSettingsMaps(old, newSettings, merged)
+}
+
+// mergeDefaultModelSettings merges the raw default_model object. Unlike a
+// typed struct round-trip, this retains explicit null values for role clears.
+func mergeDefaultModelSettings(old *core.DefaultModel, raw json.RawMessage, merged *core.DefaultModel) error {
+	newSettings := util.MapStr{}
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &newSettings); err != nil {
+			return err
+		}
+	}
+	return mergeSettingsMaps(old, newSettings, merged)
+}
+
+func mergeSettingsMaps(old interface{}, newSettings util.MapStr, merged interface{}) error {
 	oldSettings := util.MapStr{}
+	buf := util.MustToJSONBytes(old)
 	util.MustFromJSONBytes(buf, &oldSettings)
-	err := util.MergeFields(oldSettings, newSettings, true)
-	if err != nil {
+	// JSON null unmarshals into a nil map. Treat it as an empty old object so
+	// the first settings save is not discarded by MergeFields.
+	if oldSettings == nil {
+		oldSettings = util.MapStr{}
+	}
+	if newSettings == nil {
+		newSettings = util.MapStr{}
+	}
+	if err := util.MergeFields(oldSettings, newSettings, true); err != nil {
 		return err
 	}
 	buf = util.MustToJSONBytes(oldSettings)

@@ -1,9 +1,16 @@
 import { setup } from '@/service/api/guide';
 import { Button, Form, Input, Select } from 'antd';
+import type { FormInstance } from 'antd/lib';
 import { useLoading } from '@sa/hooks';
 
-const UserForm = memo(() => {
-  const [form] = Form.useForm();
+interface UserFormProps {
+  form?: FormInstance;
+  showSubmit?: boolean;
+}
+
+const UserForm = memo(({ form: providedForm, showSubmit = true }: UserFormProps) => {
+  const [internalForm] = Form.useForm();
+  const form = providedForm || internalForm;
   const formItemClassNames = 'm-b-32px';
   const inputClassNames = 'h-40px';
   const { t } = useTranslation();
@@ -13,7 +20,7 @@ const UserForm = memo(() => {
 
   const handleSubmit = async () => {
     const params = await form.validateFields();
-    const { confirm_password, ...rest } = params
+    const { confirm_password: _confirmPassword, ...rest } = params
     startLoading();
     const { error } = await setup(rest);
     endLoading();
@@ -61,7 +68,7 @@ const UserForm = memo(() => {
           rules={[
             defaultRequiredRule,
             {
-              validator: async (rule, value) => {
+              validator: async (_rule, value) => {
                 const password = await form.getFieldValue('password');
                 if (value && password !== value) {
                   throw new Error(t('form.pwdConfirm.invalid'));
@@ -80,17 +87,19 @@ const UserForm = memo(() => {
         >
           <Select className={inputClassNames} options={[{label:t('common.language.zh'), value:"zh-CN"}, {label: t('common.language.en'), value:"en-US"}]} />
         </Form.Item>
-        <div className="text-right">
-          <Button
-            className="h-56px w-56px text-24px"
-            size="large"
-            type="primary"
-            loading={loading}
-            onClick={() => handleSubmit()}
-          >
-            <SvgIcon icon="mdi:arrow-right" />
-          </Button>
-        </div>
+        {showSubmit ? (
+          <div className="text-right">
+            <Button
+              className="h-56px w-56px text-24px"
+              size="large"
+              type="primary"
+              loading={loading}
+              onClick={() => handleSubmit()}
+            >
+              <SvgIcon icon="mdi:arrow-right" />
+            </Button>
+          </div>
+        ) : null}
       </Form>
     </>
   );

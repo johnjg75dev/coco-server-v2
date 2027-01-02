@@ -12,6 +12,7 @@ import (
 
 	log "github.com/cihub/seelog"
 	"infini.sh/coco/core"
+	llmmodule "infini.sh/coco/modules/llm"
 	"infini.sh/framework/core/elastic"
 	"infini.sh/framework/core/orm"
 	"infini.sh/framework/core/security"
@@ -22,10 +23,14 @@ import (
 var sharingService = share.NewSharingService()
 
 // helper function to build the Elasticsearch field path for the document-level
-// embedding used by semantic search. It must stay in sync with the
-// RequiredEmbeddingDimension constant.
-func documentEmbeddingField() string {
-	return "ai_insights.embedding.embedding" + strconv.Itoa(core.RequiredEmbeddingDimension)
+// embedding used by semantic search. Existing callers retain the original
+// 1024-dimensional default; resolved models can provide their own dimension.
+func documentEmbeddingField(expectedDimensions ...int) string {
+	dimension := core.RequiredEmbeddingDimension
+	if len(expectedDimensions) > 0 && expectedDimensions[0] > 0 {
+		dimension = expectedDimensions[0]
+	}
+	return "ai_insights.embedding.embedding" + strconv.Itoa(dimension)
 }
 
 //func QueryDocuments(ctx1 context.Context, builder *orm.QueryBuilder, query string, datasource, integrationID, category, subcategory, richCategory string, outputDocs *[]core.Document) (*orm.SimpleResult, error) {
@@ -54,33 +59,41 @@ func QueryDocuments(ctx1 context.Context, builder *orm.QueryBuilder, query strin
 	builder.SkipFuzziness()
 
 	semanticEmbeddingField := documentEmbeddingField()
+	var embeddingModelID *core.ModelId
+	embeddingDimension := 0
+	if searchType == "semantic" || searchType == "hybrid" {
+		embeddingModelID = llmmodule.ResolveModel(core.LLMTypeEmbedding, nil)
+		if embeddingModelID == nil {
+			return nil, fmt.Errorf("no embedding model configured for semantic search")
+		}
+		dimension, err := llmmodule.EmbeddingDimension(embeddingModelID)
+		if err != nil {
+			return nil, err
+		}
+		embeddingDimension = dimension
+		semanticEmbeddingField = documentEmbeddingField(dimension)
+	}
 
 	/*
 		Search type support:
 	*/
-	// Modify the query based on search_type
+	// Keyword clauses stay in the builder. Semantic and hybrid clauses are
+	// added after query embedding so the vector can be supplied directly to
+	// Easysearch without requiring a semantic_query_enricher pipeline.
+	var hybridTextClause *orm.Clause
 	switch searchType {
 	case "semantic":
-		semanticClause := orm.SemanticQuery(semanticEmbeddingField, query, 0, "")
-		builder.Must(semanticClause)
+		// The vector query is applied after authorization filters are built.
 	case "hybrid":
 		textClauses, err := orm.BuildFuzzinessQueryClauses(query, fuzziness, defaultFields)
 		if err != nil {
 			return nil, err
 		}
-		var textClause *orm.Clause
 		if len(textClauses) == 1 {
-			textClause = textClauses[0]
+			hybridTextClause = textClauses[0]
 		} else {
-			textClause = orm.ShouldQuery(textClauses...)
+			hybridTextClause = orm.ShouldQuery(textClauses...)
 		}
-
-		// Semantic clause on ai_insights.embedding
-		semanticClause := orm.SemanticQuery(semanticEmbeddingField, query, 0, "")
-
-		// Combine with HybridQuery
-		hybridClause := orm.HybridQuery(textClause, semanticClause)
-		builder.Must(hybridClause)
 	case "keyword":
 		textClauses, err := orm.BuildFuzzinessQueryClauses(query, fuzziness, defaultFields)
 		if err != nil {
@@ -185,6 +198,16 @@ func QueryDocuments(ctx1 context.Context, builder *orm.QueryBuilder, query strin
 
 	if len(deniedDocs) > 0 {
 		builder.Must(orm.BoolQuery(orm.MustNot, orm.TermsQuery("id", deniedDocs)))
+	}
+
+	if searchType == "semantic" || searchType == "hybrid" {
+		vector, err := embedDocumentQuery(ctx1, query, embeddingModelID, embeddingDimension)
+		if err != nil {
+			return nil, err
+		}
+		if err := applyVectorQuery(builder, nearestNeighborsQuery(semanticEmbeddingField, vector), hybridTextClause); err != nil {
+			return nil, err
+		}
 	}
 
 	ctx := orm.NewContextWithParent(ctx1)

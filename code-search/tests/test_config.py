@@ -1,4 +1,77 @@
-from code_search.config import _as_root_path, load_settings
+import pytest
+
+from code_search.config import Settings, _as_root_path, load_settings
+
+
+def test_local_embedding_is_the_cost_free_default(monkeypatch):
+    monkeypatch.delenv("EMBEDDING_PROVIDER", raising=False)
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("EMBEDDING_DIM", raising=False)
+    monkeypatch.delenv("VOYAGE_API_KEY", raising=False)
+    settings = load_settings()
+    assert settings.embedding_provider == "local"
+    assert settings.embedding_model == "google/embeddinggemma-2"
+    assert settings.embedding_dim == 512
+    assert settings.voyage_api_key == ""
+
+
+def test_provider_specific_dimensions_are_validated(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
+    monkeypatch.setenv("EMBEDDING_DIM", "1024")
+    with pytest.raises(ValueError, match="local embeddings"):
+        load_settings()
+
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "voyage")
+    monkeypatch.setenv("EMBEDDING_MODEL", "")
+    monkeypatch.setenv("EMBEDDING_DIM", "1024")
+    settings = load_settings()
+    assert settings.embedding_dim == 1024
+    assert settings.embedding_model == "voyage-3.5"
+
+
+def test_embeddinggemma_rejects_unsupported_truncation_dimension(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
+    monkeypatch.setenv("EMBEDDING_MODEL", "google/embeddinggemma-2")
+    monkeypatch.setenv("EMBEDDING_DIM", "384")
+
+    with pytest.raises(ValueError, match="128, 256, 512, or 768"):
+        load_settings()
+
+
+def test_local_model_default_dimension_follows_catalog(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
+    monkeypatch.setenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+    monkeypatch.delenv("EMBEDDING_DIM", raising=False)
+
+    settings = load_settings()
+
+    assert settings.embedding_dim == 384
+
+
+def test_empty_dimension_env_uses_selected_model_default(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
+    monkeypatch.setenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+    monkeypatch.setenv("EMBEDDING_DIM", "")
+
+    settings = load_settings()
+
+    assert settings.embedding_dim == 384
+
+
+def test_other_sentence_transformers_models_allow_model_specific_dimensions(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
+    monkeypatch.setenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+    monkeypatch.setenv("EMBEDDING_DIM", "384")
+
+    settings = load_settings()
+
+    assert settings.selected_embedding_model == "sentence-transformers/all-MiniLM-L6-v2"
+    assert settings.embedding_dim_supported
+
+
+def test_direct_voyage_settings_keep_the_voyage_default():
+    settings = Settings(embedding_provider="voyage", voyage_model="voyage-custom")
+    assert settings.selected_embedding_model == "voyage-custom"
 
 
 def test_root_path_is_normalized_for_reverse_proxy():

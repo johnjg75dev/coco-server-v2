@@ -11,7 +11,7 @@ class _Connection:
         self.events = events
         self.closed = False
 
-    def execute(self, statement):
+    def execute(self, statement, params=None):
         self.events.append(("execute", statement))
         return _Cursor()
 
@@ -39,6 +39,12 @@ def test_init_creates_extension_before_registering_vector(monkeypatch):
 
     Database("postgresql://unused", create_hnsw=False).init()
 
-    assert events[0] == ("execute", "CREATE EXTENSION IF NOT EXISTS vector")
-    assert events[1] == ("register", connection)
+    schema_events = [
+        event
+        for event in events
+        if event[0] != "execute" or "pg_advisory" not in str(event[1])
+    ]
+    assert schema_events[0] == ("execute", "CREATE EXTENSION IF NOT EXISTS vector")
+    assert schema_events[1] == ("register", connection)
+    assert any("payload JSONB" in str(event[1]) for event in events if event[0] == "execute")
     assert connection.closed

@@ -112,7 +112,7 @@ Wrap the JSON result in <JSON></JSON> tags.
 </JSON>`
 };
 
-export default (props: any) => {
+const ModelSelect = (props: any) => {
   const { showSettings = true, value: propsValue, onChange, providers = [], width, modelType, showTemplate = true, namePrefix = [], allowClear = false, placeholder = '', defaultModel, onRefresh } = props;
 
   const { hasAuth } = useAuth()
@@ -165,7 +165,8 @@ export default (props: any) => {
           provider_id: item.id,
           id: `${item.id}_${model.name}`,
           name: model.name,
-          model: model,
+          dimension: model.dimension,
+          model,
         });
       });
     });
@@ -241,17 +242,27 @@ export default (props: any) => {
     });
   }, [grps]);
 
-  const onSelectValueChange = (model: any) => {
-    const {
-      settings,
-      prompt
-    } = propsValue || {};
-    const { name = '', provider_id = '' } = model || {};
+  const onSelectValueChange = (selected: any) => {
+    if (!selected) {
+      // Null is an intentional clear. Undefined is reserved for untouched
+      // form fields and is omitted by the settings request.
+      onChange?.(null);
+      return;
+    }
+
+    const current = propsValue || {};
+    const selectedModel = selected.model || {};
     onChange?.({
-      name,
-      provider_id,
-      settings,
-      prompt
+      ...current,
+      id: selected.id || `${selected.provider_id || ''}_${selected.name || ''}`,
+      name: selected.name || '',
+      provider_id: selected.provider_id || '',
+      // Keep the static model definition for settings such as reasoning and
+      // for propagating an embedding model's vector size to the API.
+      model: selectedModel,
+      dimension: selected.dimension ?? selectedModel.dimension,
+      settings: current.settings,
+      prompt: current.prompt
     });
   };
 
@@ -317,6 +328,7 @@ export default (props: any) => {
           onRefresh={onRefresh}
           actions={permissions.createModelProviders ? [
             <a
+              key='create-model-provider'
               onClick={() => {
                 window.open(
                   `#/model-provider/new`,
@@ -356,3 +368,5 @@ export default (props: any) => {
     </>
   );
 };
+
+export default ModelSelect;

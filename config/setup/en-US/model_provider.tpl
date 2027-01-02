@@ -373,3 +373,26 @@ POST $[[SETUP_INDEX_PREFIX]]model-provider$[[SETUP_SCHEMA_VER]]/$[[SETUP_DOC_TYP
   "builtin": true,
   "description": "Cohere provides advanced APIs for natural language understanding, generation, and embeddings (including the Command-R and Embed v3 series). These models are optimized for reasoning, retrieval-augmented generation (RAG), multilingual semantic search, and enterprise-scale AI applications, offering strong performance and cost-efficiency."
 }
+
+POST $[[SETUP_INDEX_PREFIX]]model-provider$[[SETUP_SCHEMA_VER]]/$[[SETUP_DOC_TYPE]]/sentence-transformers
+{
+ "_system": {
+            "owner_id": "$[[SETUP_OWNER_ID]]"
+          },
+  "id": "sentence-transformers",
+  "name": "Sentence Transformers (local)",
+  "api_key": "$[[SETUP_SENTENCE_TRANSFORMERS_API_KEY]]",
+  "api_type": "openai",
+  "base_url": "$[[SETUP_SENTENCE_TRANSFORMERS_ENDPOINT]]",
+  "icon": "font_openai",
+  "models": [
+    {"name": "sentence-transformers/all-MiniLM-L6-v2", "type": "embedding", "dimension": 384},
+    {"name": "sentence-transformers/all-mpnet-base-v2", "type": "embedding", "dimension": 768},
+    {"name": "sentence-transformers/multi-qa-MiniLM-L6-cos-v1", "type": "embedding", "dimension": 384},
+    {"name": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2", "type": "embedding", "dimension": 384},
+    {"name": "google/embeddinggemma-2", "type": "embedding", "dimension": 512}
+  ],
+  "enabled": true,
+  "builtin": true,
+  "description": "Run dense embedding models locally with Sentence Transformers. Models are cached on first use; no hosted embedding API is required."
+}

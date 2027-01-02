@@ -7,6 +7,8 @@ package system
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -14,8 +16,10 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
 	"infini.sh/framework/core/security"
 
 	"infini.sh/coco/core"
@@ -35,10 +39,11 @@ import (
 )
 
 type SetupConfig struct {
-	Name     string `json:"name,omitempty"`
-	Email    string `json:"email,omitempty"`
-	Password string `json:"password,omitempty"`
-	Language string `json:"language,omitempty"`
+	Name         string                   `json:"name,omitempty"`
+	Email        string                   `json:"email,omitempty"`
+	Password     string                   `json:"password,omitempty"`
+	Language     string                   `json:"language,omitempty"`
+	DefaultModel *SetupDefaultModelConfig `json:"default_model,omitempty"`
 }
 
 // SetupDefaultModelConfig is the payload for the default-model setup API,
@@ -73,12 +78,18 @@ type SetupModelConfig struct {
 	ModelID string         `json:"model_id,omitempty"`
 	Model   *SetupModelDef `json:"model,omitempty"`
 
+	// Dimension optionally overrides the output vector size for an embedding
+	// model. Zero preserves the provider's metadata/default.
+	Dimension int `json:"dimension,omitempty"`
+
 	APIToken string `json:"api_token,omitempty"`
 }
 
 // SetupModelDef defines a new model to be added to the selected provider.
 type SetupModelDef struct {
 	ID string `json:"id"`
+	// Dimension is the output vector size for embedding models.
+	Dimension int `json:"dimension,omitempty"`
 	// SupportReasoning indicates whether this model is capable of reasoning
 	// mode. Only meaningful for language models; ignored for vision /
 	// embedding.
@@ -90,6 +101,11 @@ type SetupModelDef struct {
 // SetupModelConfig level, not here.
 type SetupModelProvider struct {
 	ID string `json:"id,omitempty"`
+	// ClientID is an optional idempotency key for a new custom provider. It
+	// lets a retried first-start request update the provider created by its
+	// earlier attempt instead of creating a duplicate. It is not a provider
+	// reference and cannot be combined with ID.
+	ClientID string `json:"client_id,omitempty"`
 
 	/*
 	 * Fields for a new provider
@@ -101,9 +117,69 @@ type SetupModelProvider struct {
 	APIType     string `json:"api_type,omitempty"` // "openai" or "ollama"
 }
 
+// setupCustomProviderID derives a stable storage ID from the setup owner and
+// the opaque client key. Hashing keeps arbitrary client input out of ES document
+// IDs while making retries deterministic within the same owner.
+func setupCustomProviderID(ownerID, clientID string) string {
+	digest := sha256.Sum256([]byte(ownerID + "\x00" + strings.TrimSpace(clientID)))
+	return fmt.Sprintf("custom-%x", digest[:])
+}
+
 // SetupDoneKey marks server initialization as finished. Once present the
 // setup wizard is considered complete and re-running it is rejected.
 var SetupDoneKey = ".setup_done"
+
+// SetupOwnerKey is a private, retry-only record for a partially completed
+// first start. It contains a password hash, never the password itself. Keeping
+// it lets a retry resume the same owner without allowing a public caller to
+// replace an existing administrator account.
+var SetupOwnerKey = ".setup_owner"
+
+// setupInitializeMutex prevents concurrent public first-start requests from
+// racing account creation and the retry record.
+var setupInitializeMutex sync.Mutex
+
+type setupOwnerState struct {
+	OwnerID              string `json:"owner_id,omitempty"`
+	Email                string `json:"email"`
+	PasswordHash         string `json:"password_hash"`
+	TemplatesInitialized bool   `json:"templates_initialized,omitempty"`
+}
+
+const (
+	setupOwnerIDKey      = "setup_owner_id"
+	setupDirectAccessKey = "setup_direct_access"
+)
+
+func readSetupOwnerState() (*setupOwnerState, error) {
+	exists, err := kv.ExistsKey(core.DefaultSettingBucketKey, []byte(SetupOwnerKey))
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, nil
+	}
+	data, err := kv.GetValue(core.DefaultSettingBucketKey, []byte(SetupOwnerKey))
+	if err != nil {
+		return nil, err
+	}
+	state := &setupOwnerState{}
+	if err := json.Unmarshal(data, state); err != nil {
+		return nil, fmt.Errorf("decode setup owner state: %w", err)
+	}
+	if state.Email == "" || state.PasswordHash == "" {
+		return nil, fmt.Errorf("setup owner state is incomplete")
+	}
+	return state, nil
+}
+
+func writeSetupOwnerState(state *setupOwnerState) error {
+	data, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	return kv.AddValue(core.DefaultSettingBucketKey, []byte(SetupOwnerKey), data)
+}
 
 // isSetupDone reports whether server initialization has finished, and keeps
 // the framework-level setup gate in sync.
@@ -119,6 +195,9 @@ func isSetupDone() bool {
 // MCP servers, roles, etc.). The done flag is only written after the ES
 // refresh succeeds, so that a partial failure leaves the wizard re-runnable.
 func (h *APIHandler) setupInitialize(w http.ResponseWriter, req *http.Request, ps httprouter.Params) {
+	setupInitializeMutex.Lock()
+	defer setupInitializeMutex.Unlock()
+
 	if isSetupDone() {
 		panic("setup has already been completed")
 	}
@@ -127,8 +206,26 @@ func (h *APIHandler) setupInitialize(w http.ResponseWriter, req *http.Request, p
 	if err := h.DecodeJSON(req, &input); err != nil {
 		panic(err)
 	}
+	// Managed deployments receive their configuration from the operator. Do
+	// not let the public first-start endpoint bypass that trust boundary by
+	// writing providers with direct ORM access.
+	if input.DefaultModel != nil && global.Env().SystemConfig.WebAppConfig.Security.Managed {
+		h.WriteError(w, "default model setup is managed by the deployment operator", http.StatusForbidden)
+		return
+	}
+	// Validate model selections before creating the account or writing any
+	// setup templates. This keeps a malformed first-start request from leaving
+	// a partially initialized server.
+	if input.DefaultModel != nil {
+		if err := validateDefaultModelConfig(input.DefaultModel); err != nil {
+			h.WriteError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
 
 	info := common.AppConfig()
+	setupOwnerID := ""
+	setupTemplatesInitialized := false
 
 	if input.Name != "" {
 		info.ServerInfo.Name = fmt.Sprintf("%s's Coco Server", input.Name)
@@ -137,6 +234,14 @@ func (h *APIHandler) setupInitialize(w http.ResponseWriter, req *http.Request, p
 	}
 
 	if !global.Env().SystemConfig.WebAppConfig.Security.Managed {
+		if strings.TrimSpace(input.Email) == "" {
+			h.WriteError(w, "email can't be empty", http.StatusBadRequest)
+			return
+		}
+		if !util.ValidateSecure(input.Password) {
+			h.WriteError(w, "password does not meet the security requirements", http.StatusBadRequest)
+			return
+		}
 		if info.ServerInfo.Endpoint == "" {
 			var schema = "http"
 			if req.TLS != nil {
@@ -145,21 +250,111 @@ func (h *APIHandler) setupInitialize(w http.ResponseWriter, req *http.Request, p
 			info.ServerInfo.Endpoint = fmt.Sprintf("%s://%s", schema, req.Host)
 		}
 
-		if input.Password == "" {
-			panic("password can't be empty")
-		}
-
-		user, err := security.MustGetAuthenticationProvider(security.DefaultNativeAuthBackend).CreateUser(input.Name, input.Email, input.Password, true)
-		if user == nil || user.ID == "" {
-			panic("failed to init user")
-		}
+		auth := security.MustGetAuthenticationProvider(security.DefaultNativeAuthBackend)
+		state, err := readSetupOwnerState()
 		if err != nil {
 			panic(err)
 		}
+		setupTemplatesInitialized = state != nil && state.TemplatesInitialized
+		if state != nil {
+			// A retry must prove knowledge of the credentials used for the
+			// original attempt. This also prevents a public caller from taking
+			// over an account left by an interrupted setup.
+			if state.Email != input.Email || bcrypt.CompareHashAndPassword([]byte(state.PasswordHash), []byte(input.Password)) != nil {
+				h.WriteError(w, "setup was started with different account credentials", http.StatusForbidden)
+				return
+			}
+		} else {
+			exists, existing, err := auth.GetUserByLogin(input.Email)
+			if err != nil {
+				panic(err)
+			}
+			if exists && existing != nil {
+				h.WriteError(w, "an account with this email already exists; setup cannot replace it", http.StatusConflict)
+				return
+			}
+			hash, err := bcrypt.GenerateFromPassword([]byte(input.Password), bcrypt.DefaultCost)
+			if err != nil {
+				panic(err)
+			}
+			state = &setupOwnerState{Email: input.Email, PasswordHash: string(hash)}
+			// Persist the retry proof before the first write. If a later step
+			// fails, the same credentials can resume without resetting a user.
+			if err := writeSetupOwnerState(state); err != nil {
+				panic(err)
+			}
+		}
 
-		//initialize setup templates
-		if err := h.initializeSetupTemplates(user.ID, input, info.ServerInfo.Endpoint); err != nil {
-			panic(err)
+		var user *security.UserAccount
+		if state.OwnerID != "" {
+			exists, byID, err := auth.GetUserByID(state.OwnerID)
+			if err != nil {
+				panic(err)
+			}
+			if exists {
+				user = byID
+			}
+		}
+		if user != nil && (user.Password == "" || bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(input.Password)) != nil) {
+			h.WriteError(w, "setup owner credentials have changed; restore the original account before retrying", http.StatusConflict)
+			return
+		}
+		if user == nil {
+			exists, existing, err := auth.GetUserByLogin(input.Email)
+			if err != nil {
+				panic(err)
+			}
+			if exists && existing != nil {
+				if state.OwnerID != "" && existing.ID != state.OwnerID {
+					h.WriteError(w, "setup owner account does not match the original owner", http.StatusConflict)
+					return
+				}
+				if existing.Password == "" || bcrypt.CompareHashAndPassword([]byte(existing.Password), []byte(input.Password)) != nil {
+					h.WriteError(w, "setup owner credentials have changed; restore the original account before retrying", http.StatusConflict)
+					return
+				}
+				user = existing
+			} else if state.OwnerID == "" {
+				// Do not use force=true here: a public setup retry must never
+				// overwrite an existing administrator's password or roles.
+				user, err = auth.CreateUser(input.Name, input.Email, input.Password, false)
+				if err != nil {
+					panic(err)
+				}
+			} else {
+				h.WriteError(w, "the original setup owner is missing; restore that account before retrying", http.StatusConflict)
+				return
+			}
+		}
+		if user == nil || user.ID == "" {
+			panic("failed to init user")
+		}
+		if user.Email != "" && user.Email != input.Email {
+			h.WriteError(w, "setup owner email does not match the original account", http.StatusConflict)
+			return
+		}
+		if state.OwnerID != user.ID {
+			state.OwnerID = user.ID
+			if err := writeSetupOwnerState(state); err != nil {
+				panic(err)
+			}
+		}
+		setupOwnerID = user.ID
+
+		// Initialize templates once. Replaying the POST documents on every
+		// retry can overwrite a provider that an earlier attempt already
+		// customized. If initialization itself was interrupted, the flag is
+		// still false and the retry finishes the templates before applying
+		// any default-model selections.
+		if !setupTemplatesInitialized {
+			if err := h.initializeSetupTemplates(user.ID, input, info.ServerInfo.Endpoint); err != nil {
+				panic(err)
+			}
+			state.TemplatesInitialized = true
+			if err := writeSetupOwnerState(state); err != nil {
+				panic(err)
+			}
+			setupTemplatesInitialized = true
 		}
 	}
 
@@ -170,6 +365,19 @@ func (h *APIHandler) setupInitialize(w http.ResponseWriter, req *http.Request, p
 		panic(fmt.Errorf("refresh setup indices: %w", err))
 	}
 
+	// The first-start form submits account and model defaults together. Apply
+	// the model selections while setup is still public, before marking setup as
+	// complete; the existing authenticated endpoint remains available for
+	// later changes from the settings page.
+	if input.DefaultModel != nil {
+		if err := h.applySetupDefaultModelsWithAccess(req, input.DefaultModel, &info, true, setupOwnerID); err != nil {
+			panic(fmt.Errorf("apply first-start default models: %w", err))
+		}
+		if err := refreshModelProviderIndex(); err != nil {
+			panic(fmt.Errorf("refresh first-start model providers: %w", err))
+		}
+	}
+
 	//save app config
 	common.SetAppConfig(&info)
 
@@ -177,6 +385,11 @@ func (h *APIHandler) setupInitialize(w http.ResponseWriter, req *http.Request, p
 	// re-runnable.
 	if err := kv.AddValue(core.DefaultSettingBucketKey, []byte(SetupDoneKey), []byte(time.Now().String())); err != nil {
 		panic(err)
+	}
+	// The done flag is authoritative. Remove the retry record only after it
+	// is durable; a failure here must not make a completed setup re-runnable.
+	if !global.Env().SystemConfig.WebAppConfig.Security.Managed {
+		_ = kv.DeleteKey(core.DefaultSettingBucketKey, []byte(SetupOwnerKey))
 	}
 	isSetupDone()
 
@@ -389,6 +602,10 @@ func (h *APIHandler) initializeTemplate(userID string, dslTplFile string, indexP
 			return w.Write([]byte(docType))
 		case "SETUP_SERVER_ENDPOINT":
 			return w.Write([]byte(serverEndpoint))
+		case "SETUP_SENTENCE_TRANSFORMERS_ENDPOINT":
+			return w.Write([]byte(jsonTemplateValue(sentenceTransformersBaseURL())))
+		case "SETUP_SENTENCE_TRANSFORMERS_API_KEY":
+			return w.Write([]byte(jsonTemplateValue(sentenceTransformersAPIKey())))
 		}
 		//ignore unresolved variable
 		return w.Write([]byte("$[[" + tag + "]]"))
@@ -454,11 +671,30 @@ func (h *APIHandler) initializeTemplate(userID string, dslTplFile string, indexP
 //
 // Skipped silently when input has no model selections at all.
 func (h *APIHandler) applySetupDefaultModels(req *http.Request, input *SetupDefaultModelConfig, info *core.Config) error {
+	return h.applySetupDefaultModelsWithAccess(req, input, info, false, "")
+}
+
+func (h *APIHandler) applySetupDefaultModelsWithAccess(req *http.Request, input *SetupDefaultModelConfig, info *core.Config, directAccess bool, ownerID string) error {
+	if input == nil {
+		return fmt.Errorf("default model configuration is required")
+	}
+	if directAccess && ownerID == "" {
+		return fmt.Errorf("first-start model setup requires an owner")
+	}
 	if input.LanguageModel == nil && input.VisionModel == nil && input.EmbeddingModel == nil {
 		return nil
 	}
 
 	ctx := orm.NewContextWithParent(req.Context())
+	if directAccess {
+		// This context is used only by the public first-start setup endpoint.
+		// The authenticated default-model endpoint keeps the normal ORM checks.
+		ctx.DirectAccess()
+		ctx.Set(setupDirectAccessKey, true)
+	}
+	if ownerID != "" {
+		ctx.Set(setupOwnerIDKey, ownerID)
+	}
 	ctx.Refresh = orm.WaitForRefresh
 
 	resolve := func(m *SetupModelConfig, llmType core.LLMType) (*core.ModelId, error) {
@@ -469,7 +705,11 @@ func (h *APIHandler) applySetupDefaultModels(req *http.Request, input *SetupDefa
 		if err != nil {
 			return nil, err
 		}
-		return &core.ModelId{ProviderID: providerID, ID: modelName}, nil
+		dimension := m.Dimension
+		if dimension == 0 && m.Model != nil {
+			dimension = m.Model.Dimension
+		}
+		return &core.ModelId{ProviderID: providerID, ID: modelName, Dimension: dimension}, nil
 	}
 
 	languageRef, err := resolve(input.LanguageModel, core.LLMTypeLanguage)
@@ -511,6 +751,9 @@ func (h *APIHandler) applySetupDefaultModels(req *http.Request, input *SetupDefa
 //  5. When multiple selections reference the same builtin provider (matched by
 //     ModelProvider.ID), they must all carry the same api_token.
 func validateDefaultModelConfig(input *SetupDefaultModelConfig) error {
+	if input == nil {
+		return fmt.Errorf("default model configuration is required")
+	}
 	type roleEntry struct {
 		name   string
 		cfg    *SetupModelConfig
@@ -532,8 +775,36 @@ func validateDefaultModelConfig(input *SetupDefaultModelConfig) error {
 		if r.cfg == nil {
 			continue
 		}
-		hasID := r.cfg.ModelID != ""
+		hasID := strings.TrimSpace(r.cfg.ModelID) != ""
 		hasModel := r.cfg.Model != nil
+		providerID := strings.TrimSpace(r.cfg.ModelProvider.ID)
+		clientID := strings.TrimSpace(r.cfg.ModelProvider.ClientID)
+		modelName := strings.TrimSpace(r.cfg.ModelID)
+		if hasModel {
+			modelName = strings.TrimSpace(r.cfg.Model.ID)
+		}
+
+		if providerID != "" && clientID != "" {
+			return fmt.Errorf("%s: client_id cannot be combined with an existing provider id", r.name)
+		}
+		if len(clientID) > 200 {
+			return fmt.Errorf("%s: client_id is too long", r.name)
+		}
+
+		if r.cfg.Dimension != 0 && r.name != "embedding_model" {
+			return fmt.Errorf("%s: dimension is only valid for embedding models", r.name)
+		}
+		if r.cfg.Dimension != 0 && !isSupportedEmbeddingDimensionForModel(modelName, r.cfg.Dimension) {
+			return fmt.Errorf("%s: unsupported embedding dimension %d for model %s", r.name, r.cfg.Dimension, modelName)
+		}
+		if hasModel && r.cfg.Model.Dimension != 0 {
+			if r.name != "embedding_model" || !isSupportedEmbeddingDimensionForModel(modelName, r.cfg.Model.Dimension) {
+				return fmt.Errorf("%s: invalid embedding dimension %d", r.name, r.cfg.Model.Dimension)
+			}
+			if r.cfg.Dimension != 0 && r.cfg.Dimension != r.cfg.Model.Dimension {
+				return fmt.Errorf("%s: conflicting model dimension values", r.name)
+			}
+		}
 
 		// Rule 1
 		if hasID == hasModel {
@@ -541,7 +812,7 @@ func validateDefaultModelConfig(input *SetupDefaultModelConfig) error {
 		}
 		if hasModel {
 			// Rule 2
-			if r.cfg.Model.ID == "" {
+			if strings.TrimSpace(r.cfg.Model.ID) == "" {
 				return fmt.Errorf("%s: model.id is required", r.name)
 			}
 			// Rule 3
@@ -550,20 +821,38 @@ func validateDefaultModelConfig(input *SetupDefaultModelConfig) error {
 			}
 		}
 		// Rule 4
-		if r.cfg.ModelProvider.ID == "" && hasID {
+		if providerID == "" && hasID {
 			return fmt.Errorf("%s: model_id cannot be used with a custom provider; use model instead", r.name)
 		}
-		// Rule 5
-		if pid := r.cfg.ModelProvider.ID; pid != "" {
-			if prev, ok := seenProviders[pid]; ok {
-				if prev.token != r.cfg.APIToken {
+		if providerID == "" {
+			if strings.TrimSpace(r.cfg.ModelProvider.Name) == "" || strings.TrimSpace(r.cfg.ModelProvider.APIType) == "" {
+				return fmt.Errorf("%s: custom provider requires name and api_type", r.name)
+			}
+		} else if providerID == sentenceTransformersProviderID && r.name != "embedding_model" {
+			return fmt.Errorf("%s: the local Sentence Transformers provider only supports embedding models", r.name)
+		}
+		// Rule 5. Custom providers use their idempotency key so repeated
+		// selections cannot disagree about the provider-level token.
+		providerKey := providerID
+		if providerKey == "" && clientID != "" {
+			providerKey = "client:" + clientID
+		}
+		if providerKey != "" {
+			if prev, ok := seenProviders[providerKey]; ok {
+				// An omitted token means "preserve the stored secret". It is
+				// therefore compatible with a token supplied for another role;
+				// two different non-empty tokens are still ambiguous.
+				if prev.token != "" && r.cfg.APIToken != "" && prev.token != r.cfg.APIToken {
 					return fmt.Errorf(
 						"conflicting api_token for the same model provider used by %s and %s",
 						prev.role, r.name,
 					)
 				}
+				if prev.token == "" && r.cfg.APIToken != "" {
+					seenProviders[providerKey] = seenProvider{role: r.name, token: r.cfg.APIToken}
+				}
 			} else {
-				seenProviders[pid] = seenProvider{role: r.name, token: r.cfg.APIToken}
+				seenProviders[providerKey] = seenProvider{role: r.name, token: r.cfg.APIToken}
 			}
 		}
 	}
@@ -575,11 +864,66 @@ func validateDefaultModelConfig(input *SetupDefaultModelConfig) error {
 // llmType identifies the role the selection plays so that any newly added
 // model carries the correct Type when written to ES.
 func ensureSetupModelProvider(ctx *orm.Context, m *SetupModelConfig, llmType core.LLMType) (string, string, error) {
+	if ctx == nil {
+		return "", "", fmt.Errorf("model provider setup context is required")
+	}
+	if m == nil {
+		return "", "", fmt.Errorf("model selection is required")
+	}
 	sp := m.ModelProvider
+	sp.ID = strings.TrimSpace(sp.ID)
+	clientID := strings.TrimSpace(sp.ClientID)
+	if sp.ID != "" && clientID != "" {
+		return "", "", fmt.Errorf("client_id cannot be combined with an existing provider id")
+	}
+	if len(clientID) > 200 {
+		return "", "", fmt.Errorf("client_id is too long")
+	}
 
-	modelName := m.ModelID
+	// A direct-access context is only valid for the owner created by the
+	// current first-start request. Never use it to update another tenant's
+	// provider, including when setup is retried after a partial failure.
+	directAccess, _ := ctx.Get(setupDirectAccessKey).(bool)
+	ownerID, _ := ctx.Get(setupOwnerIDKey).(string)
+	if directAccess && ownerID == "" {
+		return "", "", fmt.Errorf("first-start model setup requires an owner")
+	}
+
+	customProviderID := ""
+	if sp.ID == "" && clientID != "" {
+		customProviderID = setupCustomProviderID(ownerID, clientID)
+		sp.ID = customProviderID
+	}
+
+	modelName := strings.TrimSpace(m.ModelID)
 	if m.Model != nil {
-		modelName = m.Model.ID
+		modelName = strings.TrimSpace(m.Model.ID)
+	}
+	if modelName == "" {
+		return "", "", fmt.Errorf("model id is required")
+	}
+	var modelDef *SetupModelDef
+	if m.Model != nil {
+		definition := *m.Model
+		definition.ID = modelName
+		modelDef = &definition
+	}
+
+	dimension := m.Dimension
+	if dimension == 0 && modelDef != nil {
+		dimension = modelDef.Dimension
+	}
+	if dimension != 0 && (llmType != core.LLMTypeEmbedding || !isSupportedEmbeddingDimensionForModel(modelName, dimension)) {
+		return "", "", fmt.Errorf("invalid embedding dimension %d for model [%s]", dimension, modelName)
+	}
+	if modelDef != nil && m.Dimension != 0 && modelDef.Dimension != 0 && m.Dimension != modelDef.Dimension {
+		return "", "", fmt.Errorf("conflicting model dimension values for model [%s]", modelName)
+	}
+	if modelDef != nil && llmType != core.LLMTypeLanguage && modelDef.SupportReasoning {
+		return "", "", fmt.Errorf("support_reasoning is only valid for language models")
+	}
+	if sp.ID == sentenceTransformersProviderID && llmType != core.LLMTypeEmbedding {
+		return "", "", fmt.Errorf("the local Sentence Transformers provider only supports embedding models")
 	}
 
 	// Existing provider (builtin or previously created): update API key,
@@ -587,17 +931,119 @@ func ensureSetupModelProvider(ctx *orm.Context, m *SetupModelConfig, llmType cor
 	if sp.ID != "" {
 		provider := core.ModelProvider{}
 		provider.ID = sp.ID
-		exists, err := orm.GetV2(ctx, &provider)
+		// Keep system fields so the public first-start path can enforce
+		// ownership instead of mistaking an ownerless provider for its own.
+		exists, err := orm.GetWithSystemFields(ctx, &provider)
 		if err != nil {
 			return "", "", err
 		}
 		if !exists {
-			return "", "", fmt.Errorf("model provider [%s] not found", sp.ID)
+			if customProviderID != "" {
+				providerID, err := createCustomSetupProvider(ctx, sp, modelName, modelDef, llmType, dimension, m.APIToken, ownerID, customProviderID)
+				if err != nil {
+					return "", "", err
+				}
+				return providerID, modelName, nil
+			}
+			if sp.ID != sentenceTransformersProviderID {
+				return "", "", fmt.Errorf("model provider [%s] not found", sp.ID)
+			}
+			// The local provider is built from server-side configuration, never
+			// from the public catalog (which intentionally hides its URL/key).
+			provider = localSentenceTransformersProvider(append([]core.Model(nil), fallbackSentenceTransformersModels...))
+			provider.ID = sentenceTransformersProviderID
+			provider.APIKey = sentenceTransformersAPIKey()
+			if ownerID != "" {
+				provider.SetOwnerID(ownerID)
+			}
+			if m.APIToken != "" {
+				provider.APIKey = m.APIToken
+			}
+			if modelDef != nil {
+				upsertProviderModelWithDimension(&provider, *modelDef, llmType, dimension)
+			} else {
+				found := false
+				for i := range provider.Models {
+					if provider.Models[i].Name == modelName {
+						if provider.Models[i].Type != "" && provider.Models[i].Type != llmType {
+							return "", "", fmt.Errorf("model [%s] has type %s, not %s", modelName, provider.Models[i].Type, llmType)
+						}
+						if dimension > 0 {
+							provider.Models[i].Dimension = dimension
+						}
+						found = true
+						break
+					}
+				}
+				if !found {
+					if dimension == 0 {
+						return "", "", fmt.Errorf("local model [%s] has no known dimension; provide one", modelName)
+					}
+					provider.Models = append(provider.Models, core.Model{Name: modelName, Type: llmType, Dimension: dimension})
+				}
+			}
+			if err := provider.ValidateModels(); err != nil {
+				return "", "", err
+			}
+			if err := orm.Create(ctx, &provider); err != nil {
+				return "", "", err
+			}
+			common.GeneralObjectCache.Delete(common.ModelProviderCachePrimary, provider.ID)
+			return provider.ID, modelName, nil
 		}
-		provider.APIKey = m.APIToken
+		if customProviderID != "" {
+			if strings.TrimSpace(sp.Name) == "" || strings.TrimSpace(sp.APIType) == "" {
+				return "", "", fmt.Errorf("custom model provider requires name and api_type")
+			}
+			// A retry may correct fields from the interrupted attempt. Update
+			// only the idempotently identified custom provider, never a builtin
+			// or another owner's provider.
+			provider.Name = sp.Name
+			provider.Description = sp.Description
+			provider.Icon = sp.Icon
+			provider.BaseURL = sp.BaseURL
+			provider.APIType = sp.APIType
+			provider.Builtin = false
+		}
+		if directAccess && provider.GetOwnerID() != ownerID {
+			return "", "", fmt.Errorf("model provider [%s] does not belong to the setup owner", sp.ID)
+		}
+		// An omitted token means "keep the existing secret". In particular,
+		// selecting a local model must not erase COCO_CODE_SEARCH_API_KEY.
+		if m.APIToken != "" {
+			provider.APIKey = m.APIToken
+		}
 		provider.Enabled = true
-		if m.Model != nil {
-			upsertProviderModel(&provider, *m.Model, llmType)
+		if modelDef != nil {
+			upsertProviderModelWithDimension(&provider, *modelDef, llmType, dimension)
+		} else {
+			found := false
+			for i := range provider.Models {
+				if provider.Models[i].Name != modelName {
+					continue
+				}
+				found = true
+				if provider.Models[i].Type != "" && provider.Models[i].Type != llmType {
+					return "", "", fmt.Errorf("model [%s] on provider [%s] has type %s, not %s", modelName, sp.ID, provider.Models[i].Type, llmType)
+				}
+				if dimension > 0 {
+					provider.Models[i].Dimension = dimension
+				}
+				break
+			}
+			if !found {
+				// Hub discovery can return a model that is not yet in the
+				// persisted local provider. An explicit dimension is enough to
+				// register that dense local model safely.
+				if sp.ID == sentenceTransformersProviderID && llmType == core.LLMTypeEmbedding && dimension > 0 {
+					provider.Models = append(provider.Models, core.Model{Name: modelName, Type: llmType, Dimension: dimension})
+				} else {
+					return "", "", fmt.Errorf("model [%s] not found on provider [%s]; provide a model definition", modelName, sp.ID)
+				}
+			}
+		}
+		if err := provider.ValidateModels(); err != nil {
+			return "", "", err
 		}
 		if err := orm.Update(ctx, &provider); err != nil {
 			return "", "", err
@@ -606,30 +1052,61 @@ func ensureSetupModelProvider(ctx *orm.Context, m *SetupModelConfig, llmType cor
 		return provider.ID, modelName, nil
 	}
 
-	// Custom provider: create a new one with the selected model registered.
+	// Custom provider without an idempotency key retains the original
+	// create-new behavior for API compatibility. The setup UI supplies a key
+	// so interrupted first-start requests can resume the same provider.
+	providerID, err := createCustomSetupProvider(ctx, sp, modelName, modelDef, llmType, dimension, m.APIToken, ownerID, "")
+	if err != nil {
+		return "", "", err
+	}
+	return providerID, modelName, nil
+}
+
+// createCustomSetupProvider validates and persists a new custom provider. An
+// explicit providerID is used only for an idempotency-key retry; otherwise the
+// ORM generates the ID as before.
+func createCustomSetupProvider(ctx *orm.Context, sp SetupModelProvider, modelName string, modelDef *SetupModelDef, llmType core.LLMType, dimension int, apiToken, ownerID, providerID string) (string, error) {
+	if strings.TrimSpace(sp.Name) == "" || strings.TrimSpace(sp.APIType) == "" {
+		return "", fmt.Errorf("custom model provider requires name and api_type")
+	}
 	provider := &core.ModelProvider{
 		Name:        sp.Name,
 		Description: sp.Description,
 		Icon:        sp.Icon,
 		BaseURL:     sp.BaseURL,
 		APIType:     sp.APIType,
-		APIKey:      m.APIToken,
+		APIKey:      apiToken,
 		Enabled:     true,
 		Builtin:     false,
 	}
-	provider.Models = []core.Model{newProviderModel(modelName, m.Model, llmType)}
-	if err := orm.Create(ctx, provider); err != nil {
-		return "", "", err
+	provider.ID = providerID
+	provider.Models = []core.Model{newProviderModelWithDimension(modelName, modelDef, llmType, dimension)}
+	if ownerID != "" {
+		provider.SetOwnerID(ownerID)
 	}
-	return provider.ID, modelName, nil
+	if err := provider.ValidateModels(); err != nil {
+		return "", err
+	}
+	if err := orm.Create(ctx, provider); err != nil {
+		return "", err
+	}
+	common.GeneralObjectCache.Delete(common.ModelProviderCachePrimary, provider.ID)
+	return provider.ID, nil
 }
 
 // newProviderModel builds a Model for an ES write, carrying the role's
 // LLM type and (when provided) the SupportReasoning flag.
 func newProviderModel(name string, def *SetupModelDef, llmType core.LLMType) core.Model {
-	m := core.Model{Name: name, Type: llmType}
+	return newProviderModelWithDimension(name, def, llmType, 0)
+}
+
+func newProviderModelWithDimension(name string, def *SetupModelDef, llmType core.LLMType, dimension int) core.Model {
+	m := core.Model{Name: name, Type: llmType, Dimension: dimension}
 	if def != nil {
 		m.SupportReasoning = def.SupportReasoning
+		if m.Dimension == 0 {
+			m.Dimension = def.Dimension
+		}
 	}
 	return m
 }
@@ -638,12 +1115,21 @@ func newProviderModel(name string, def *SetupModelDef, llmType core.LLMType) cor
 // updates the matching entry in place when one with the same name already
 // exists.
 func upsertProviderModel(provider *core.ModelProvider, def SetupModelDef, llmType core.LLMType) {
+	upsertProviderModelWithDimension(provider, def, llmType, 0)
+}
+
+func upsertProviderModelWithDimension(provider *core.ModelProvider, def SetupModelDef, llmType core.LLMType, dimension int) {
 	for i := range provider.Models {
 		if provider.Models[i].Name == def.ID {
 			provider.Models[i].Type = llmType
 			provider.Models[i].SupportReasoning = def.SupportReasoning
+			if dimension > 0 {
+				provider.Models[i].Dimension = dimension
+			} else if def.Dimension > 0 {
+				provider.Models[i].Dimension = def.Dimension
+			}
 			return
 		}
 	}
-	provider.Models = append(provider.Models, newProviderModel(def.ID, &def, llmType))
+	provider.Models = append(provider.Models, newProviderModelWithDimension(def.ID, &def, llmType, dimension))
 }

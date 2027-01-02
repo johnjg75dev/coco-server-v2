@@ -4,6 +4,12 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .model_catalog import (
+    DEFAULT_MODEL_DIMENSIONS,
+    EMBEDDINGGEMMA2_DIMENSIONS,
+    EMBEDDINGGEMMA2_MODEL_ID,
+)
+
 
 DEFAULT_AOSP_PROJECTS = (
     "platform/frameworks/base",
@@ -11,6 +17,7 @@ DEFAULT_AOSP_PROJECTS = (
     "platform/system/core",
     "platform/system/security",
 )
+DEFAULT_LOCAL_MODEL = EMBEDDINGGEMMA2_MODEL_ID
 
 
 def _as_bool(value: str | bool | None, default: bool = False) -> bool:
@@ -40,12 +47,22 @@ class Settings:
     voyage_api_key: str = ""
     voyage_base_url: str = "https://api.voyageai.com/v1"
     voyage_model: str = "voyage-3.5"
+    embedding_provider: str = "local"
+    embedding_model: str | None = None
+    embedding_cache_dir: str = "/data/models"
+    embedding_device: str = "cpu"
+    embedding_multimodal: bool = True
     vector_store: str = "pgvector"
     qdrant_url: str = "http://localhost:6333"
     qdrant_api_key: str = ""
     qdrant_collection: str = "code_chunks"
     embedding_dim: int = 512
     embedding_batch_size: int = 16
+    job_poll_interval: float = 2.0
+    job_retry_interval: float = 30.0
+    job_max_retry_interval: float = 300.0
+    job_max_attempts: int = 5
+    job_lease_seconds: float = 900.0
     source_root: Path = Path("/data/sources")
     cleanup_source: bool = True
     github_token: str = ""
@@ -65,10 +82,24 @@ class Settings:
     arxiv_timeout: float = 30.0
 
     @property
+    def selected_embedding_model(self) -> str:
+        if self.embedding_model:
+            return self.embedding_model
+        return DEFAULT_LOCAL_MODEL if self.embedding_provider == "local" else self.voyage_model
+
+    @property
     def embedding_dim_supported(self) -> bool:
-        # These are the output dimensions supported by the Voyage models used
-        # by this starter. Keeping the dimension fixed also keeps pgvector's
-        # column type and Qdrant collection configuration in sync.
+        # EmbeddingGemma 2 supports MRL truncation at these dimensions. Voyage
+        # has a different set of output dimensions; validate at configuration
+        # load time so a provider switch cannot silently corrupt an index.
+        if self.embedding_provider == "local":
+            if self.selected_embedding_model == DEFAULT_LOCAL_MODEL:
+                return self.embedding_dim in EMBEDDINGGEMMA2_DIMENSIONS
+            # Other Sentence Transformers models have model-specific native
+            # dimensions and optional MRL support. The runner validates the
+            # actual output instead of rejecting every non-EmbeddingGemma
+            # model up front.
+            return self.embedding_dim > 0
         return self.embedding_dim in {256, 512, 1024, 2048}
 
 
@@ -88,19 +119,40 @@ def load_settings() -> Settings:
         for item in raw_projects.replace("\n", ",").split(",")
         if item.strip()
     )
+    provider = os.getenv("EMBEDDING_PROVIDER", "local").strip().lower()
+    voyage_model = os.getenv("VOYAGE_MODEL", "voyage-3.5")
+    default_model = DEFAULT_LOCAL_MODEL if provider == "local" else voyage_model
+    embedding_model = os.getenv("EMBEDDING_MODEL") or default_model
+    default_dimension = (
+        DEFAULT_MODEL_DIMENSIONS.get(embedding_model, 512)
+        if provider == "local"
+        else 512
+    )
     settings = Settings(
         database_url=os.getenv("DATABASE_URL", ""),
         api_key=os.getenv("API_KEY", ""),
         root_path=_as_root_path(os.getenv("ROOT_PATH", "")),
         voyage_api_key=os.getenv("VOYAGE_API_KEY", ""),
         voyage_base_url=os.getenv("VOYAGE_BASE_URL", "https://api.voyageai.com/v1").rstrip("/"),
-        voyage_model=os.getenv("VOYAGE_MODEL", "voyage-3.5"),
+        voyage_model=voyage_model,
+        embedding_provider=provider,
+        embedding_model=embedding_model,
+        embedding_cache_dir=os.getenv("HF_HOME", "/data/models"),
+        embedding_device=os.getenv("EMBEDDING_DEVICE", "cpu").strip().lower(),
+        embedding_multimodal=_as_bool(os.getenv("LOCAL_EMBEDDING_MULTIMODAL"), True),
         vector_store=os.getenv("VECTOR_STORE", "pgvector").strip().lower(),
         qdrant_url=os.getenv("QDRANT_URL", "http://localhost:6333").rstrip("/"),
         qdrant_api_key=os.getenv("QDRANT_API_KEY", ""),
         qdrant_collection=os.getenv("QDRANT_COLLECTION", "code_chunks"),
-        embedding_dim=_as_int(os.getenv("EMBEDDING_DIM"), 512),
+        embedding_dim=_as_int(os.getenv("EMBEDDING_DIM"), default_dimension),
         embedding_batch_size=max(1, _as_int(os.getenv("EMBEDDING_BATCH_SIZE"), 16)),
+        job_poll_interval=max(0.2, _as_float(os.getenv("JOB_POLL_INTERVAL"), 2.0)),
+        job_retry_interval=max(0.0, _as_float(os.getenv("JOB_RETRY_INTERVAL"), 30.0)),
+        job_max_retry_interval=max(
+            0.0, _as_float(os.getenv("JOB_MAX_RETRY_INTERVAL"), 300.0)
+        ),
+        job_max_attempts=max(1, min(20, _as_int(os.getenv("JOB_MAX_ATTEMPTS"), 5))),
+        job_lease_seconds=max(30.0, _as_float(os.getenv("JOB_LEASE_SECONDS"), 900.0)),
         source_root=Path(os.getenv("SOURCE_ROOT", "/data/sources")),
         cleanup_source=_as_bool(os.getenv("CLEANUP_SOURCE"), True),
         github_token=os.getenv("GITHUB_TOKEN", ""),
@@ -124,8 +176,18 @@ def load_settings() -> Settings:
         arxiv_delay=max(0.0, _as_float(os.getenv("ARXIV_DELAY"), 3.0)),
         arxiv_timeout=max(5.0, _as_float(os.getenv("ARXIV_TIMEOUT"), 30)),
     )
+    if settings.embedding_provider not in {"local", "voyage"}:
+        raise ValueError("EMBEDDING_PROVIDER must be either 'local' or 'voyage'")
     if settings.vector_store not in {"pgvector", "qdrant"}:
         raise ValueError("VECTOR_STORE must be either 'pgvector' or 'qdrant'")
     if not settings.embedding_dim_supported:
-        raise ValueError("EMBEDDING_DIM must be one of 256, 512, 1024, or 2048")
+        if settings.embedding_provider == "local":
+            if settings.selected_embedding_model == DEFAULT_LOCAL_MODEL:
+                raise ValueError("EMBEDDING_DIM must be one of 128, 256, 512, or 768 for local embeddings (EmbeddingGemma 2)")
+            raise ValueError("EMBEDDING_DIM must be a positive integer for the selected local model")
+        raise ValueError("EMBEDDING_DIM must be one of 256, 512, 1024, or 2048 for Voyage")
+    if settings.embedding_device not in {"auto", "cpu", "cuda"}:
+        raise ValueError("EMBEDDING_DEVICE must be auto, cpu, or cuda")
+    if settings.job_max_retry_interval < settings.job_retry_interval:
+        raise ValueError("JOB_MAX_RETRY_INTERVAL cannot be smaller than JOB_RETRY_INTERVAL")
     return settings

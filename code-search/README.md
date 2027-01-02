@@ -8,10 +8,12 @@ A self-hosted ingestion and hybrid semantic-search starter for **GitHub reposito
 - **AOSP ingestion** using Google's official `repo` tool, `--partial-clone`, manifest project resolution, and one-project-at-a-time syncing.
 - **arXiv ingestion** by paper ID/URL or keyword/native query, with Atom metadata, PDF text extraction, and abstract fallback for scanned or unreadable PDFs.
 - **Website ingestion** for public HTML pages with same-host scoping, robots.txt, redirect checks, private-network blocking, and page/size limits.
-- **Voyage embeddings** with document/query modes, bounded batches, retries, and output-dimension validation.
+- **Cost-free local multimodal embeddings** using `google/embeddinggemma-2` through Sentence Transformers. Text, images, and combined text/image inputs share a vector space; no hosted embedding API is required.
+- **Optional Voyage embeddings** with document/query modes, bounded batches, retries, and output-dimension validation when `EMBEDDING_PROVIDER=voyage`.
+- **Durable Postgres-backed job queue** with a separate worker, persistent payloads, atomic claims, lease recovery, configurable polling, and exponential retries. Redis or RabbitMQ is not required.
 - **PostgreSQL + pgvector** for metadata, full-text keyword search, and vector search. **Qdrant is an optional alternative** for vectors; Postgres remains the metadata/keyword system of record.
 - **Hybrid search** (`vector`, `keyword`, or `hybrid`), stable source/document/chunk IDs, source links, line ranges, language, and symbol metadata.
-- **Authenticated FastAPI API**, background ingestion jobs, a CLI, and a same-origin browser UI.
+- **Authenticated FastAPI API**, durable ingestion jobs, a CLI, and a same-origin browser UI.
 
 ## Architecture
 
@@ -19,11 +21,18 @@ A self-hosted ingestion and hybrid semantic-search starter for **GitHub reposito
 GitHub tarball / AOSP repo / arXiv metadata + PDF / public website
                   |
                   v
+       durable job payload in PostgreSQL
+                  |
+                  v
+          separate code-search worker
+                  |
+                  v
           text extraction + chunking
                   |
                   v
-       Voyage embedding API (hosted)
+       local EmbeddingGemma 2 (or optional Voyage)
                   |
+                  v
           +-------+--------+
           |                |
           v                v
@@ -35,7 +44,24 @@ GitHub tarball / AOSP repo / arXiv metadata + PDF / public website
    Hybrid search API + browser UI
 ```
 
-The default embedding configuration is `voyage-3.5` with `EMBEDDING_DIM=512`. Voyage supports 256, 512, 1024, and 2048 output dimensions for the models used here; changing the dimension requires a fresh database/collection or a deliberate migration.
+The default embedding configuration is local `google/embeddinggemma-2` with
+`EMBEDDING_DIM=512`. It uses Sentence Transformers 6.1+, disables the unused
+audio tower, and keeps the text and vision encoders in one shared space. The
+model has native 768-dimensional output and supports 128, 256, and 512 through
+Matryoshka truncation (768 is also valid); 512 is the default to match the
+existing pgvector schema. Other schema dimensions, such as 384, are rejected
+for this model. CPU inference uses float32. The first vector request downloads the model into `/data/models`;
+later requests use the cache and can run with `HF_HUB_OFFLINE=true`.
+
+There is no hosted embedding API charge. The initial model download, VPS
+hardware, and electricity are still real costs. Voyage remains available as an
+opt-in provider with a paid API key and supports 256, 512, 1024, and 2048
+output dimensions for the models used here.
+
+**Changing embedding provider, model, or dimension requires a fresh vector
+store or reingestion of every source.** Vectors from different models are not
+compatible even when their dimensions happen to match. In particular, existing
+Voyage vectors must be reindexed before using local vector or hybrid search.
 
 ## Capacity and AOSP safety
 
@@ -52,25 +78,34 @@ Therefore:
 
 ## Quick start on the VPS
 
-Requirements: Docker Engine with Compose v2, a Voyage API key, and enough disk for the selected sources.
+Requirements: Docker Engine with Compose v2 and enough disk for the selected sources and model cache. No Voyage API key is needed for the default local provider.
 
 ```bash
 cd code-search
 cp .env.example .env
-# Edit .env: replace POSTGRES_PASSWORD, API_KEY, and VOYAGE_API_KEY.
+# Edit .env: replace POSTGRES_PASSWORD and API_KEY. Keep the default
+# EMBEDDING_PROVIDER=local for cost-free local embeddings.
 # Use URL-safe characters in POSTGRES_PASSWORD because it is placed in DATABASE_URL.
 
 docker compose up -d --build
-docker compose logs -f app
+docker compose logs -f app worker
 ```
 
-The app initializes the schema and vector collection at startup. PostgreSQL and Qdrant are not published to host ports. The app listens on internal port `8000`; it is not published directly to a host port.
+Compose starts both the API (`app`) and the durable job executor (`worker`). The app initializes the schema and vector collection at startup; the worker initializes the same schema before claiming jobs. PostgreSQL and Qdrant are not published to host ports. The app listens on internal port `8000`; it is not published directly to a host port.
 
 When deploying through **Coolify**, add the public domain under **Domains**, select the `app` service, and use internal port `8000`. Coolify configures Traefik routing and HTTPS; no additional Nginx or Caddy reverse-proxy service is needed. Open the configured domain, paste the same `API_KEY` into the UI, and use the ingestion tabs. The UI stores the key only in `sessionStorage` for the current tab.
 
+The model is downloaded lazily on the first text, image, or vector request. To prewarm the shared cache before indexing, run:
+
+```bash
+docker compose exec worker code-search embed --text "warm up the local model"
+```
+
+For offline inference after that download, set `HF_HUB_OFFLINE=true` in `.env` and recreate the services. The model checkpoint is Apache-2.0; review its license and your hardware requirements before deployment.
+
 ### Unified repository deployment
 
-From the **repository root**, use the root `.env.example` and `docker-compose.yml` instead. This starts Coco Server, code-search, and Postgres together, with optional Qdrant support and no bundled reverse proxy:
+From the **repository root**, use the root `.env.example` and `docker-compose.yml` instead. This starts Coco Server, code-search (API and worker), and Postgres together, with optional Qdrant support and no bundled reverse proxy:
 
 ```bash
 cp .env.example .env
@@ -92,6 +127,38 @@ From the repository root, use the service name `code-search` for CLI commands, f
 docker compose exec code-search code-search init-db
 docker compose exec code-search code-search ingest-github --repo your-org/your-repo --ref main
 ```
+
+## Durable job queue
+
+The HTTP ingestion endpoints write a job ID, kind, and payload to the
+`ingestion_jobs` Postgres table and return `202`. They no longer run work in an
+in-memory thread pool, so an API restart does not discard queued jobs. The
+`worker` service executes those rows; Redis and RabbitMQ are optional alternatives,
+not additional requirements for this deployment.
+
+- `JOB_POLL_INTERVAL` controls how often an idle worker checks for due work
+  (default `2` seconds).
+- A failed attempt is requeued with exponential backoff starting at
+  `JOB_RETRY_INTERVAL` (default `30` seconds), capped at
+  `JOB_MAX_RETRY_INTERVAL` (default `300` seconds). `JOB_MAX_ATTEMPTS` defaults
+  to `5`; exhausted jobs become `failed` and remain visible for inspection.
+- Workers claim due rows atomically with `FOR UPDATE SKIP LOCKED`. A lease and
+  heartbeat prevent a long job from being claimed by another worker, while an
+  expired lease is recovered after a crash.
+- `GET /api/jobs?status=failed` lists exhausted jobs. `POST
+  /api/jobs/{job_id}/retry` manually requeues a failed job with a fresh attempt
+  budget.
+- For a one-off worker invocation, run `docker compose exec worker
+  code-search worker --once` (at most one due job).
+
+Delivery is **at least once**, not exactly once. If a worker dies after writing
+results but before acknowledging the job, the job can run again. Source
+reindexing replaces that source's documents/chunks and vector points; operators
+should still make ingestion idempotent when adding new job types.
+
+The CLI `ingest-*` commands remain synchronous, one-off administrative commands
+for debugging. Use the authenticated HTTP ingestion endpoints when you want the
+durable queue and retries.
 
 ### Initialize or inspect from the CLI
 
@@ -173,7 +240,7 @@ docker compose exec app code-search search "Android Binder transaction" --mode h
 docker compose exec app code-search search "ServiceManager" --mode keyword --limit 10
 ```
 
-Search results contain the chunk text, source/path, line range, score, and (when available) a link to the original GitHub, Android, or arXiv source. Keyword-only search does not call Voyage; vector and hybrid modes do.
+Search results contain the chunk text, source/path, line range, score, and (when available) a link to the original GitHub, Android, or arXiv source. Keyword-only search does not call an embedding provider; vector and hybrid modes use the configured local or Voyage embedder.
 
 ## Optional Qdrant mode
 
@@ -191,36 +258,76 @@ Qdrant stores vectors while Postgres stores canonical documents, chunks, metadat
 
 To return to pgvector, set `VECTOR_STORE=pgvector`, recreate the app without the Qdrant profile, and reingest if the previous pgvector data was removed or its dimension changed.
 
+## Local multimodal embeddings
+
+The default provider runs entirely in the application/worker containers. Text
+ingestion and vector search use the model's `Document` and `SearchQuery` prompts.
+The authenticated embedding endpoint also accepts an image or a combined
+text/image input:
+
+```bash
+curl -sS -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
+  --data '{"text":"a diagram of the Android binder IPC"}' \
+  http://<vps-address>:8000/api/embeddings
+```
+
+For an image, send base64 (a `data:image/...;base64,...` URL also works) in the
+`image` field. Supplying both `text` and `image` creates one composed multimodal
+vector. Images are limited to 10 MB and are not written to disk. The endpoint
+returns the model, dimension, and vector; it does not persist the image. Existing
+source ingestion indexes text chunks; image vectors can be used by a client for
+cross-modal retrieval.
+
+The CLI provides the same local text/image capability without the HTTP API:
+
+```bash
+docker compose exec worker code-search embed --text "binder transaction"
+docker compose exec worker code-search embed --image /data/sources/example.png --text "binder diagram"
+```
+
+Set `LOCAL_EMBEDDING_MULTIMODAL=false` only for a text-only deployment; that
+also unloads the vision tower. Image requests require the multimodal setting.
+On a CPU-only VPS, start with one worker and a modest `EMBEDDING_BATCH_SIZE`;
+each API/worker process has its own in-memory model copy, although they share
+the persistent model cache.
+
 ## HTTP API
 
-All `/api/*` routes except health require `X-API-Key: <API_KEY>` or `Authorization: Bearer <API_KEY>`. In the unified VPS deployment, prefix these routes with `/code-search` (for example, `/code-search/api/search` and `/code-search/health`); standalone deployments use the paths below directly.
+All `/api/*` routes except health and the public metadata catalog require `X-API-Key: <API_KEY>` or `Authorization: Bearer <API_KEY>`. The OpenAI-compatible `/v1/embeddings` route also requires that key. In the unified VPS deployment, prefix these routes with `/code-search` (for example, `/code-search/api/search` and `/code-search/health`) when `CODE_SEARCH_ROOT_PATH=/code-search`; standalone deployments use the paths below directly.
 
 - `GET /health`
 - `GET /api/config`
+- `GET /api/embedding-models` (public metadata; optional bounded `limit` and `online` refresh)
+- `POST /v1/embeddings` (OpenAI-compatible local text embeddings with `model`, `input`, and optional `dimensions`)
 - `GET /api/sources`
 - `DELETE /api/sources/{source_id}`
 - `POST /api/ingest/github` with `{"repo":"owner/repo","ref":"main"}`
 - `POST /api/ingest/aosp` with `{"branch":"android-latest-release","projects":["platform/frameworks/base"]}`
 - `POST /api/ingest/site` with `{"url":"https://example.com/docs","max_pages":20}`
 - `POST /api/ingest/arxiv` with `{"paper_ids":["1706.03762"],"include_pdf":true}` or `{"query":"graph networks","max_results":5,"include_pdf":false}`
-- `GET /api/jobs/{job_id}`
+- `GET /api/jobs` and `GET /api/jobs/{job_id}`
+- `POST /api/jobs/{job_id}/retry`
+- `POST /api/embeddings` with `text`, `image` (base64), or both
 - `GET /api/search?q=...&mode=hybrid&limit=10`
 
 FastAPI's OpenAPI documentation is available at `/docs` when the app is running. Ingestion endpoints return `202` with a job ID; long AOSP/arXiv jobs should be polled through the job endpoint.
 
 ## Coco Server integration boundary
 
-The public Coco interface already exposes GitHub/GitLab/Gitea and website data-source connectors plus embedding-model configuration, so those can be used for ordinary document ingestion. This starter provides the custom code/AOSP/arXiv pipeline and its own search API/UI.
+The main Coco Server first-start page can list this service's Sentence Transformers catalog and save a local provider/default embedding model. Run this service with `EMBEDDING_PROVIDER=local` for that integration; `/v1/embeddings` rejects requests when Voyage is selected. Set `COCO_CODE_SEARCH_URL` to the service's reachable internal URL and `COCO_CODE_SEARCH_API_KEY` to the same `API_KEY` used here. The public catalog returns metadata only; provider credentials and this service's internal connection details stay private.
 
-It **does not automatically write to Coco Server's internal datastores**. A direct Coco integration requires the Coco server source/version, its supported custom-datasource or API mechanism, and credentials. Once that is available, the natural integration point is the OpenAPI search endpoint above or a purpose-built Coco connector; no unsupported endpoint guesses are baked into this project.
+Changing the embedding model or vector dimension changes the vector field used by Coco Server semantic/hybrid search. Reindex existing documents before using those modes with the new model; changing only the vector field does not make existing vectors compatible.
+
+This starter still provides the custom code/AOSP/arXiv pipeline and its own search API/UI. It **does not automatically write to Coco Server's internal datastores**. Ordinary Coco document ingestion and code-search ingestion remain separate unless a supported connector or API integration is configured.
 
 ## Operations and security
 
-- Keep `API_KEY`, `VOYAGE_API_KEY`, `POSTGRES_PASSWORD`, and `GITHUB_TOKEN` in `.env`, not source code or chat logs.
+- Keep `API_KEY`, `POSTGRES_PASSWORD`, and `GITHUB_TOKEN` in `.env`, not source code or chat logs. `VOYAGE_API_KEY` is only needed when explicitly using the Voyage provider.
 - Use HTTPS and a reverse proxy for the publicly reachable app. Do not expose Postgres or Qdrant directly.
 - Website crawling is intentionally restricted to public HTTP(S) addresses. It does not authenticate to private sites and respects robots.txt.
 - arXiv metadata and PDFs are fetched only from arxiv.org hosts. PDF text extraction does not perform OCR; abstract fallback keeps metadata-only or scanned papers searchable.
-- Voyage receives the text being embedded. Private repository content therefore leaves the VPS through that hosted API.
+- With the default local provider, text and image inference stays inside the containers; only the initial model download needs external network access. With `EMBEDDING_PROVIDER=voyage`, text being embedded leaves the VPS through that hosted API.
+- Back up `postgres_data` along with the application data: it contains both indexed vectors and durable job payloads/retry state.
 - AOSP's unauthenticated download quota can be triggered by shared IPs. AOSP offers authenticated access through its `/a/` manifest flow; configure credentials through Git's credential mechanism rather than embedding them in URLs.
 - Back up the `postgres_data` volume before reindexing. Source cleanup is enabled by default, so deleted source checkouts cannot be used to rebuild vectors without downloading them again.
 - Reindexing a source replaces its documents/chunks and vector points. It is not yet a delta-based incremental sync.
@@ -233,18 +340,19 @@ python -m venv .venv
 .venv/bin/pytest -q
 ```
 
-The tests cover chunking, file discovery, manifest resolution, embedding response parsing, crawl safeguards, arXiv ID/Atom/PDF handling and abstract fallback, search merging, and batched indexing with fake backends. Docker/Postgres/Qdrant integration still needs to be exercised on the VPS.
+The tests cover chunking, file discovery, manifest resolution, Voyage and local embedding response parsing, text/image model inputs, queue retry behavior, pgvector initialization order, crawl safeguards, arXiv ID/Atom/PDF handling and abstract fallback, search merging, and batched indexing with fake backends. Docker/Postgres/Qdrant and a real model download still need to be exercised on the VPS.
 
 ## Layout
 
 ```text
 src/code_search/
-  api.py              FastAPI app and background jobs
+  api.py              FastAPI app and durable job enqueue endpoints
   server.py           ASGI entrypoint with reverse-proxy root-path support
-  cli.py              command-line entry point
+  cli.py              command-line entry point, worker, and embedding commands
   chunking.py         bounded code/text chunking and file discovery
-  database.py         Postgres schema and queries
-  embeddings.py       Voyage client
+  database.py         Postgres schema, vector queries, and atomic job queue
+  embeddings.py       local EmbeddingGemma 2 and optional Voyage clients
+  worker.py           leased worker loop, retries, and stale-job recovery
   indexer.py          batched document/chunk writer
   ingestion.py        GitHub/AOSP/arXiv/website orchestration
   search.py           hybrid result merging
