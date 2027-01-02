@@ -34,6 +34,7 @@ class ChunkRecord:
     end_line: int
     symbol: str | None = None
     embedding_text: str = ""
+    title: str | None = None
 
 
 @dataclass

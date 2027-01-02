@@ -38,6 +38,13 @@ def main(argv: list[str] | None = None) -> None:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("init-db", help="Create database schema and vector collection")
+    reset = subparsers.add_parser(
+        "reset-embeddings",
+        help="Retype chunks.embedding to EMBEDDING_DIM and clear all indexed rows (requires --yes)",
+    )
+    reset.add_argument(
+        "--yes", action="store_true", help="Confirm deletion of every chunk and document"
+    )
     worker_parser = subparsers.add_parser("worker", help="Process durable queued jobs")
     worker_parser.add_argument(
         "--once", action="store_true", help="process at most one due job and exit"
@@ -95,6 +102,20 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.command == "init-db":
         _init_db()
+        return
+
+    if args.command == "reset-embeddings":
+        if not args.yes:
+            parser.error(
+                "reset-embeddings deletes every chunk and document; pass --yes to confirm"
+            )
+        settings = load_settings()
+        db = Database(
+            settings.database_url,
+            embedding_dim=settings.embedding_dim,
+            create_hnsw=settings.vector_store == "pgvector",
+        )
+        _print(db.reset_embedding_dim(settings.embedding_dim))
         return
 
     settings = load_settings()

@@ -5,10 +5,11 @@ x-code-search-environment: &code-search-environment
   API_KEY: ${API_KEY:?Set API_KEY in .env}
   VOYAGE_API_KEY: ${VOYAGE_API_KEY:-}
   VOYAGE_BASE_URL: ${VOYAGE_BASE_URL:-https://api.voyageai.com/v1}
-  EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
-  EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+  EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-llamacpp}
+  EMBEDDING_MODEL: ${EMBEDDING_MODEL:-embeddinggemma-2}
   EMBEDDING_DEVICE: ${EMBEDDING_DEVICE:-cpu}
   LOCAL_EMBEDDING_MULTIMODAL: ${LOCAL_EMBEDDING_MULTIMODAL:-true}
+  LLAMACPP_BASE_URL: ${LLAMACPP_BASE_URL:-http://embeddings:8080/v1}
   HF_HOME: /data/models
   HF_HUB_DISABLE_TELEMETRY: "1"
   HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-false}
@@ -54,6 +55,8 @@ x-code-search-defaults: &code-search-defaults
   depends_on:
     postgres:
       condition: service_healthy
+    embeddings:
+      condition: service_started
   restart: unless-stopped
 
 services:
@@ -79,6 +82,27 @@ services:
     # If your Docker host requires the capabilities mentioned in the Coco
     # installation guide, add them here or in a local Compose override:
     # cap_add: [SYS_PTRACE, SYS_NICE]
+
+  # EmbeddingGemma 2 (Q4_K_M GGUF, ~180 MB) served by llama.cpp's
+  # OpenAI-compatible /v1/embeddings endpoint. 768-dim native vectors, text
+  # only. The model downloads on first start into the embeddings_models volume.
+  embeddings:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    restart: unless-stopped
+    command: ["--embeddings", "-hf", "prithivMLmods/EmbeddingGemma-2-GGUF:Q4_K_M", "--port", "8080", "--batch-size", "4096", "--ubatch-size", "4096"]
+    environment:
+      LLAMA_CACHE: /models
+    volumes:
+      - embeddings_models:/models
+    expose:
+      - "8080"
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 10
+      start_period: 180s
 
   postgres:
     image: pgvector/pgvector:1.0.0-pg16
@@ -133,4 +157,5 @@ volumes:
   coco_logs:
   postgres_data:
   qdrant_data:
+  embeddings_models:
   code_search_data:

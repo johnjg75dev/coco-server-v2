@@ -11,6 +11,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import httpx
 from bs4 import BeautifulSoup
 
+from ..job_log import job_log
 from ..models import PageRecord
 
 
@@ -142,6 +143,7 @@ def crawl_site(
                 robots.allow_all = True
         except (httpx.HTTPError, WebsiteError):
             robots.allow_all = True
+        job_log(f"crawling {start_url} (max {max_pages} pages)")
 
         queue = [start_url]
         seen: set[str] = set()

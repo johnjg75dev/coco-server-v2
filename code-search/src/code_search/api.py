@@ -277,6 +277,14 @@ def list_jobs(
     return _database(request.app.state.settings).list_jobs(status=status, limit=limit)
 
 
+@app.get("/api/jobs/{job_id}/logs", dependencies=[Depends(authorize)])
+def job_logs(request: Request, job_id: str, limit: int = Query(500, ge=1, le=1000)):
+    db = _database(request.app.state.settings)
+    if db.get_job(job_id) is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {"job_id": job_id, "events": db.list_job_events(job_id, limit=limit)}
+
+
 @app.get("/api/jobs/summary", dependencies=[Depends(authorize)])
 def jobs_summary(request: Request):
     return _database(request.app.state.settings).job_status_counts()

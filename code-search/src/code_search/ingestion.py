@@ -12,6 +12,7 @@ from .config import Settings
 from .database import Database
 from .embeddings import Embedder, build_embedder
 from .indexer import Indexer
+from .job_log import job_log
 from .models import IngestionStats, stable_uuid
 from .sources.aosp import (
     check_free_disk,
@@ -147,6 +148,7 @@ class IngestionService:
         if source_id:
             try:
                 self.db.set_source_status(source_id, "failed")
+                job_log(f"source {source_id} marked failed", level="error")
             except Exception:
                 pass
 
@@ -171,9 +173,11 @@ class IngestionService:
         root.mkdir(parents=True, exist_ok=True)
         try:
             with self._source_directory("github-") as temporary:
+                job_log(f"downloading {repo}@{ref} tarball")
                 checkout, commit = download_github_repo(
                     repo, ref, temporary, token=self.settings.github_token
                 )
+                job_log(f"checked out commit {commit}")
                 revision = commit or ref
                 self.db.upsert_source(
                     id=source_id,
@@ -200,6 +204,10 @@ class IngestionService:
                 )
                 stats = indexer.index_directory(
                     checkout, metadata={"repository": repo, "commit": commit}
+                )
+                job_log(
+                    f"indexing complete: {stats.files} files, "
+                    f"{stats.chunks} chunks, {stats.skipped} skipped"
                 )
                 self._add_stats(stats)
                 self.db.set_source_status(source_id, "indexed")
@@ -236,6 +244,7 @@ class IngestionService:
                 check_free_disk(root, max(350, self.settings.aosp_min_free_gb))
             for project, relative_path in resolved:
                 check_free_disk(root, self.settings.aosp_min_free_gb)
+                job_log(f"syncing {project}")
                 sync_project(root, project, jobs=self.settings.aosp_sync_jobs)
                 checkout = project_path(root, relative_path)
                 revision = project_revision(root, relative_path)
@@ -337,6 +346,10 @@ class IngestionService:
                 on_page=receive,
             )
             stats = indexer.close()
+            job_log(
+                f"crawl complete: {stats.files} pages, "
+                f"{stats.chunks} chunks, {stats.skipped} skipped"
+            )
             self._add_stats(stats)
             self.db.set_source_status(source_id, "indexed")
             return self.stats.as_dict()
@@ -361,12 +374,14 @@ class IngestionService:
         if has_ids == has_query:
             raise ArxivError("Provide exactly one of paper_ids or query")
         max_results = self.settings.arxiv_max_results if max_results is None else max_results
+        job_log(f"fetching arXiv papers: {paper_ids or query}")
         papers = fetch_arxiv_papers(
             paper_ids=paper_ids,
             query=query,
             max_results=max_results,
             timeout=self.settings.arxiv_timeout,
         )
+        job_log(f"fetched {len(papers)} papers")
         root = Path(self.settings.source_root)
         root.mkdir(parents=True, exist_ok=True)
         current_source: str | None = None

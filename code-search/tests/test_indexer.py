@@ -25,7 +25,7 @@ class FakeStore:
 
 
 class FakeEmbedder:
-    def embed(self, texts, *, input_type=None):
+    def embed(self, texts, *, input_type=None, titles=None):
         assert input_type == "document"
         return [[0.1, 0.2] for _ in texts]
 

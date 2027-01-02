@@ -13,6 +13,7 @@ from .chunking import (
 )
 from .database import Database
 from .embeddings import Embedder
+from .job_log import job_log
 from .models import ChunkRecord, DocumentRecord, IngestionStats, stable_uuid
 from .vector_store import PostgresVectorStore, QdrantVectorStore
 
@@ -123,9 +124,12 @@ class Indexer:
                     embedding_text=self._embedding_text(
                         path, language, chunk.symbol, chunk.content
                     ),
+                    title=title or path,
                 )
             )
         self.stats.files += 1
+        if self.stats.files % 25 == 0:
+            job_log(f"indexed {self.stats.files} files so far")
         if len(self._chunks) >= self.embed_batch_size:
             self.flush()
 
@@ -176,14 +180,23 @@ class Indexer:
             return
         # Documents are inserted before their chunks to satisfy the foreign key.
         self.db.insert_documents(self._documents.values())
+        job_log(
+            f"inserted {len(self._documents)} documents for source {self.source_name}"
+        )
         chunks = list(self._chunks)
         for start in range(0, len(chunks), self.embed_batch_size):
             batch = chunks[start : start + self.embed_batch_size]
             vectors = self.embedder.embed(
-                [item.embedding_text for item in batch], input_type="document"
+                [item.embedding_text for item in batch],
+                input_type="document",
+                titles=[item.title for item in batch],
             )
             self.store.write(batch, vectors)
             self.stats.chunks += len(batch)
+            job_log(
+                f"embedded and stored {len(batch)} chunks "
+                f"({self.stats.chunks} total)"
+            )
         self._documents.clear()
         self._chunks.clear()
 

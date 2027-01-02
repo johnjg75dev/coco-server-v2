@@ -7,6 +7,7 @@ import threading
 import uuid
 from typing import Any, Callable
 
+from . import job_log as joblog
 from .config import Settings
 from .database import Database
 from .ingestion import IngestionService
@@ -30,6 +31,23 @@ def redact_error(settings: Settings, exc: Exception) -> str:
         if secret:
             message = message.replace(secret, "[redacted]")
     return message
+
+
+def _payload_hint(payload: dict[str, Any]) -> str:
+    for key in ("repo", "url", "query", "manifest_url"):
+        value = payload.get(key)
+        if value:
+            return f"{key}={value}"
+    if payload.get("paper_ids"):
+        ids = payload["paper_ids"]
+        return f"paper_ids={','.join(str(i) for i in ids[:5])}"
+    try:
+        import json
+
+        blob = json.dumps(payload, default=str)
+        return blob[:200] + ("…" if len(blob) > 200 else "")
+    except Exception:
+        return ""
 
 
 def retry_delay(attempt: int, *, initial: float, maximum: float) -> float:
@@ -189,73 +207,97 @@ class JobWorker:
         with self._state_lock:
             self._current_job_id = job_id
         self._record_heartbeat(current_job_id=job_id)
-        outcome: str | None = None
-        kind = str(job["kind"])
-        payload = job.get("payload") or {}
-        attempts = int(job.get("attempts") or 1)
-        max_attempts = int(job.get("max_attempts") or self.settings.job_max_attempts)
-        if attempts > max_attempts:
-            # claim_next_job also recovers expired running leases. Do not turn
-            # an already exhausted lease into one more ingestion attempt.
-            try:
-                self.db.fail_job(
-                    job_id,
-                    "maximum ingestion attempts exhausted",
-                    retry_delay=None,
-                )
-            except Exception:
-                logger.exception("Could not record exhausted job %s", job_id)
-            with self._state_lock:
-                self._current_job_id = None
-            self._record_heartbeat(current_job_id=None, failed_delta=1)
-            return True
-        heartbeat = _LeaseHeartbeat(
-            self.db, job_id, self.settings.job_lease_seconds
-        )
-        heartbeat.start()
+        log_token = joblog.bind(self.db, job_id)
         try:
-            service = self._get_service()
-            service.initialize()
-            stats = dispatch_ingestion(service, kind, payload)
-            self.db.succeed_job(job_id, stats)
-            outcome = "succeeded"
-        except Exception as exc:
-            outcome = "failed"
-            error = redact_error(self.settings, exc)
-            delay = (
-                None
-                if attempts >= max_attempts
-                else retry_delay(
-                    attempts,
-                    initial=self.settings.job_retry_interval,
-                    maximum=self.settings.job_max_retry_interval,
-                )
+            outcome: str | None = None
+            kind = str(job["kind"])
+            payload = job.get("payload") or {}
+            attempts = int(job.get("attempts") or 1)
+            max_attempts = int(job.get("max_attempts") or self.settings.job_max_attempts)
+            payload_hint = _payload_hint(payload)
+            joblog.job_log(
+                f"Job claimed (attempt {attempts}/{max_attempts}): {kind}"
+                + (f" {payload_hint}" if payload_hint else "")
             )
+            if attempts > max_attempts:
+                # claim_next_job also recovers expired running leases. Do not turn
+                # an already exhausted lease into one more ingestion attempt.
+                joblog.job_log(
+                    "Maximum attempts exhausted; marking job failed", level="error"
+                )
+                try:
+                    self.db.fail_job(
+                        job_id,
+                        "maximum ingestion attempts exhausted",
+                        retry_delay=None,
+                    )
+                except Exception:
+                    logger.exception("Could not record exhausted job %s", job_id)
+                with self._state_lock:
+                    self._current_job_id = None
+                self._record_heartbeat(current_job_id=None, failed_delta=1)
+                return True
+            heartbeat = _LeaseHeartbeat(
+                self.db, job_id, self.settings.job_lease_seconds
+            )
+            heartbeat.start()
             try:
-                self.db.fail_job(job_id, error, retry_delay=delay)
-            except Exception:
-                # Leaving the lease in place is safer than losing the error:
-                # another worker can recover the running row after it expires.
-                logger.exception("Could not record failure for job %s", job_id)
-            else:
-                logger.warning(
-                    "Job %s attempt %s/%s failed; retry delay=%s seconds: %s",
-                    job_id,
-                    attempts,
-                    max_attempts,
-                    delay if delay is not None else "final",
-                    error,
+                service = self._get_service()
+                service.initialize()
+                stats = dispatch_ingestion(service, kind, payload)
+                self.db.succeed_job(job_id, stats)
+                outcome = "succeeded"
+                joblog.job_log(f"Job succeeded: {stats}")
+            except Exception as exc:
+                outcome = "failed"
+                error = redact_error(self.settings, exc)
+                delay = (
+                    None
+                    if attempts >= max_attempts
+                    else retry_delay(
+                        attempts,
+                        initial=self.settings.job_retry_interval,
+                        maximum=self.settings.job_max_retry_interval,
+                    )
                 )
+                try:
+                    self.db.fail_job(job_id, error, retry_delay=delay)
+                except Exception:
+                    # Leaving the lease in place is safer than losing the error:
+                    # another worker can recover the running row after it expires.
+                    logger.exception("Could not record failure for job %s", job_id)
+                else:
+                    joblog.job_log(
+                        f"Attempt failed: {error}",
+                        level="error",
+                    )
+                    joblog.job_log(
+                        "Job marked failed; manual retry is possible via "
+                        "POST /api/jobs/{0}/retry".format(job_id)
+                        if delay is None
+                        else f"Job requeued; next attempt in {delay:.0f}s",
+                        level="error" if delay is None else "info",
+                    )
+                    logger.warning(
+                        "Job %s attempt %s/%s failed; retry delay=%s seconds: %s",
+                        job_id,
+                        attempts,
+                        max_attempts,
+                        delay if delay is not None else "final",
+                        error,
+                    )
+            finally:
+                heartbeat.stop()
+                with self._state_lock:
+                    self._current_job_id = None
+                self._record_heartbeat(
+                    current_job_id=None,
+                    succeeded_delta=1 if outcome == "succeeded" else 0,
+                    failed_delta=1 if outcome == "failed" else 0,
+                )
+            return True
         finally:
-            heartbeat.stop()
-            with self._state_lock:
-                self._current_job_id = None
-            self._record_heartbeat(
-                current_job_id=None,
-                succeeded_delta=1 if outcome == "succeeded" else 0,
-                failed_delta=1 if outcome == "failed" else 0,
-            )
-        return True
+            joblog.unbind(log_token)
 
     def run_forever(self) -> None:
         logger.info(

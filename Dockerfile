@@ -16,10 +16,11 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY code-search/ ./
-# Use the CPU wheel by default; the PyPI CUDA wheel can add several GB of
-# unused libraries on a VPS. GPU users can override the torch installation.
-RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu \
-    && pip install --no-cache-dir '.[local]'
+# The image talks to a llama.cpp --embeddings sidecar for vectors
+# (EMBEDDING_PROVIDER=llamacpp), so it installs without the heavy [local]
+# (in-process model) extras. Set EMBEDDING_PROVIDER=local and install
+# '.[local]' explicitly if you want the in-process runner instead.
+RUN pip install --no-cache-dir .
 
 ENV PYTHONPATH=/app/src \
     HF_HOME=/data/models \

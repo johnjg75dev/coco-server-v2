@@ -56,6 +56,13 @@
     table.workers { width:100%; border-collapse:collapse; margin-top:12px; }
     table.workers th, table.workers td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); font-size:13px; overflow-wrap:anywhere; }
     table.workers th { color:var(--muted); font-weight:600; }
+    .joblogs { margin-top:6px; }
+    .joblogs summary { cursor:pointer; color:var(--muted); font-size:13px; }
+    .logbody { margin-top:6px; max-height:300px; overflow:auto; border:1px solid var(--line); border-radius:8px; padding:8px; font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace; }
+    .logline { white-space:pre-wrap; overflow-wrap:anywhere; }
+    .logtime { color:var(--muted); margin-right:6px; }
+    .level { font-weight:700; margin-right:6px; }
+    .level-error { color:#fca5a5; } .level-warn { color:#fde68a; } .level-info { color:#93c5fd; } .level-debug { color:#9aa9bc; }
   </style>
 </head>
 <body>
@@ -181,9 +188,10 @@
     const el = document.createElement('article'); el.className = 'jobrow';
     const stats = job.stats && Object.keys(job.stats).length ? ' · stats ' + JSON.stringify(job.stats) : '';
     const err = job.error ? '<details><summary>error (attempt ' + esc(job.attempts) + '/' + esc(job.max_attempts) + ')</summary><pre>' + esc(job.error) + '</pre></details>' : '';
+    const logs = '<details class="joblogs"><summary>Logs</summary><div class="logbody"><button class="secondary loadlogs" data-id="' + esc(job.id) + '" type="button">Load logs</button></div></details>';
     el.innerHTML = '<div><div><b>' + esc(job.kind) + '</b> ' + pill(job.status) + ' <span class="meta">' + esc(job.id) + '</span></div>'
       + '<div class="meta">queued ' + fmtTs(job.created_at) + (job.started_at ? ' · started ' + fmtTs(job.started_at) : '') + (job.finished_at ? ' · finished ' + fmtTs(job.finished_at) : '') + ' · attempts ' + esc(job.attempts) + '/' + esc(job.max_attempts) + esc(stats) + '</div>'
-      + err + '</div>'
+      + err + logs + '</div>'
       + (job.status === 'failed' ? '<div class="actions"><button class="secondary retry" data-id="' + esc(job.id) + '" type="button">Retry</button></div>' : '');
     return el;
   }
@@ -204,6 +212,20 @@
     loadJobs();
   });
   $('jobsList').addEventListener('click', async (event) => {
+    const loadBtn = event.target.closest('button.loadlogs');
+    if (loadBtn) {
+      loadBtn.disabled = true;
+      const body = loadBtn.closest('.logbody');
+      try {
+        const data = await api('api/jobs/' + encodeURIComponent(loadBtn.dataset.id) + '/logs');
+        const events = data.events || [];
+        body.innerHTML = (events.length
+          ? events.map(e => '<div class="logline"><span class="logtime">' + esc(fmtTs(e.created_at)) + '</span><span class="level level-' + esc(e.level) + '">' + esc(String(e.level).toUpperCase()) + '</span>' + esc(e.message) + '</div>').join('')
+          : '<div class="status">No log entries (jobs started before logging existed have none).</div>')
+          + '<div class="actions"><button class="secondary loadlogs" data-id="' + esc(loadBtn.dataset.id) + '" type="button">Refresh</button></div>';
+      } catch (e) { body.innerHTML = '<div class="status error">' + esc(e.message) + '</div>'; }
+      return;
+    }
     const btn = event.target.closest('button.retry'); if (!btn) return;
     btn.disabled = true;
     try { await api('api/jobs/' + encodeURIComponent(btn.dataset.id) + '/retry', { method: 'POST' }); status('jobsStatus', 'Job requeued', 'ok'); loadJobs(); }

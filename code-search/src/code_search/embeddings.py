@@ -16,7 +16,11 @@ class Embedder(Protocol):
     """The small interface used by ingestion and search."""
 
     def embed(
-        self, texts: Sequence[str], *, input_type: str | None = None
+        self,
+        texts: Sequence[str],
+        *,
+        input_type: str | None = None,
+        titles: Sequence[str | None] | None = None,
     ) -> list[list[float]]: ...
 
     def embed_query(self, query: str) -> list[float]: ...
@@ -29,8 +33,33 @@ def _batches(items: Sequence[str], size: int) -> Iterable[Sequence[str]]:
         yield items[start : start + size]
 
 
+def _gemma_prompts(
+    texts: Sequence[str], input_type: str | None, titles: Sequence[str | None] | None
+) -> list[str]:
+    """Apply EmbeddingGemma 2's task instruction prefixes for text inputs.
+
+    Prefixes are required for the asymmetric retrieval setup (documents are
+    indexed with a title prefix, queries with the task prefix). Formatting
+    lives here — not in the model's Sentence Transformers config — so the HF
+    in-process runner and the llama.cpp sidecar produce identical prompts.
+    """
+    if input_type == "query":
+        return ["task: search result | query: " + text for text in texts]
+    if input_type == "document":
+        with_titles = titles is not None and len(titles) == len(texts)
+        out = []
+        for index, text in enumerate(texts):
+            title = titles[index] if with_titles else None
+            title = " ".join(str(title or "").split())[:200] or "none"
+            out.append(f"title: {title} | text: {text}")
+        return out
+    return list(texts)
+
+
 class VoyageEmbedder:
     """Small Voyage HTTP client with bounded batches and retry handling."""
+
+    prompt_mode = "server"  # Voyage applies retrieval prefixes server-side.
 
     def __init__(
         self,
@@ -80,6 +109,11 @@ class VoyageEmbedder:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        return self._request_with_retry(body, headers, len(texts))
+
+    def _request_with_retry(
+        self, body: dict, headers: dict, expected: int
+    ) -> list[list[float]]:
         last_error = "unknown error"
         for attempt in range(4):
             try:
@@ -91,7 +125,7 @@ class VoyageEmbedder:
                 if attempt < 3:
                     time.sleep(min(2**attempt, 4))
                     continue
-                raise EmbeddingError(f"Voyage request failed: {last_error}") from exc
+                raise EmbeddingError(f"Embeddings request failed: {last_error}") from exc
 
             if response.status_code in {429, 500, 502, 503, 504} and attempt < 3:
                 retry_after = response.headers.get("Retry-After")
@@ -103,14 +137,14 @@ class VoyageEmbedder:
                 continue
             if response.status_code >= 400:
                 raise EmbeddingError(
-                    f"Voyage API returned {response.status_code}: {self._error_body(response)}"
+                    f"Embeddings API returned {response.status_code}: {self._error_body(response)}"
                 )
             try:
                 payload = response.json()
             except ValueError as exc:
-                raise EmbeddingError("Voyage returned a non-JSON response") from exc
-            return self._parse_response(payload, len(texts))
-        raise EmbeddingError(f"Voyage request failed after retries: {last_error}")
+                raise EmbeddingError("Embeddings API returned a non-JSON response") from exc
+            return self._parse_response(payload, expected)
+        raise EmbeddingError(f"Embeddings request failed after retries: {last_error}")
 
     def _parse_response(self, payload: object, expected: int) -> list[list[float]]:
         if not isinstance(payload, dict):
@@ -138,11 +172,19 @@ class VoyageEmbedder:
                 raise EmbeddingError("Voyage returned a non-numeric embedding") from exc
         return vectors
 
-    def embed(self, texts: Sequence[str], *, input_type: str | None = None) -> list[list[float]]:
+    def embed(
+        self,
+        texts: Sequence[str],
+        *,
+        input_type: str | None = None,
+        titles: Sequence[str | None] | None = None,
+    ) -> list[list[float]]:
         if not texts:
             return []
         if input_type not in {None, "document", "query"}:
             raise ValueError("input_type must be document, query, or None")
+        if getattr(self, "prompt_mode", "server") == "gemma":
+            texts = _gemma_prompts(list(texts), input_type, titles)
         vectors: list[list[float]] = []
         for batch in _batches(texts, self.batch_size):
             vectors.extend(self._post(batch, input_type))
@@ -150,6 +192,45 @@ class VoyageEmbedder:
 
     def embed_query(self, query: str) -> list[float]:
         return self.embed([query], input_type="query")[0]
+
+
+class LlamaCppEmbedder(VoyageEmbedder):
+    """OpenAI-compatible /embeddings client for a llama.cpp ``--embeddings`` server.
+
+    llama-server serves EmbeddingGemma 2's native 768-dim vectors in the
+    Q4_K_M GGUF, needs no API key, and returns the plain OpenAI shape, so the
+    payload is minimal. Use this for a local quantized runner; use ``local``
+    for the in-process Sentence Transformers runner and ``voyage`` for the
+    hosted Voyage API.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str = "embeddinggemma-2",
+        dimension: int = 768,
+        base_url: str = "http://localhost:8080/v1",
+        batch_size: int = 16,
+        timeout: float = 120.0,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        # llama-server does not check credentials; pass any placeholder.
+        super().__init__(
+            "llamacpp",
+            model=model,
+            dimension=dimension,
+            base_url=base_url,
+            batch_size=batch_size,
+            timeout=timeout,
+            transport=transport,
+        )
+
+    prompt_mode = "gemma"
+
+    def _post(self, texts: Sequence[str], input_type: str | None) -> list[list[float]]:
+        body = {"input": list(texts), "model": self.model}
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        return self._request_with_retry(body, headers, len(texts))
 
 
 class LocalEmbeddingGemma2:
@@ -160,6 +241,8 @@ class LocalEmbeddingGemma2:
     of a model download. The audio tower is disabled by default; text and
     vision remain in one shared embedding space.
     """
+
+    prompt_mode = "gemma"
 
     def __init__(
         self,
@@ -293,7 +376,11 @@ class LocalEmbeddingGemma2:
         return self._vectors(raw, expected)
 
     def embed(
-        self, texts: Sequence[str], *, input_type: str | None = None
+        self,
+        texts: Sequence[str],
+        *,
+        input_type: str | None = None,
+        titles: Sequence[str | None] | None = None,
     ) -> list[list[float]]:
         if not texts:
             return []
@@ -301,8 +388,18 @@ class LocalEmbeddingGemma2:
             raise ValueError("input_type must be document, query, or None")
         if any(not isinstance(text, str) for text in texts):
             raise ValueError("Text embeddings require string inputs")
-        prompt_name = {"document": "Document", "query": "SearchQuery"}.get(input_type)
-        return self._encode(list(texts), expected=len(texts), prompt_name=prompt_name)
+        if getattr(self, "prompt_mode", "gemma") == "gemma":
+            return self._encode(
+                _gemma_prompts(list(texts), input_type, titles),
+                expected=len(texts),
+            )
+        if getattr(self, "prompt_mode", "gemma") == "aliases":
+            # Generic Sentence Transformers models advertise lowercase prompt
+            # names (query/document); pass the canonical names and let the
+            # runner resolve the advertised aliases, or none at all.
+            prompt_name = {"document": "Document", "query": "SearchQuery"}.get(input_type)
+            return self._encode(list(texts), expected=len(texts), prompt_name=prompt_name)
+        return self._encode(list(texts), expected=len(texts))
 
     def embed_query(self, query: str) -> list[float]:
         return self.embed([query], input_type="query")[0]
@@ -332,6 +429,8 @@ class LocalSentenceTransformer(LocalEmbeddingGemma2):
     Sentence Transformers models use the same local cache/device path but do
     not assume EmbeddingGemma's audio tower or prompt names.
     """
+
+    prompt_mode = "aliases"
 
     def _load_model(self) -> Any:
         if self._model is not None:
@@ -457,6 +556,13 @@ def build_embedder(settings: Any) -> Embedder:
             cache_dir=settings.embedding_cache_dir,
             device=settings.embedding_device,
             multimodal=settings.embedding_multimodal,
+        )
+    if settings.embedding_provider == "llamacpp":
+        return LlamaCppEmbedder(
+            model=settings.selected_embedding_model,
+            dimension=settings.embedding_dim,
+            base_url=settings.llamacpp_base_url,
+            batch_size=settings.embedding_batch_size,
         )
     if settings.embedding_provider == "voyage":
         return VoyageEmbedder(

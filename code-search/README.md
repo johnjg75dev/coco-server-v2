@@ -84,7 +84,7 @@ Requirements: Docker Engine with Compose v2 and enough disk for the selected sou
 cd code-search
 cp .env.example .env
 # Edit .env: replace POSTGRES_PASSWORD and API_KEY. Keep the default
-# EMBEDDING_PROVIDER=local for cost-free local embeddings.
+# EMBEDDING_PROVIDER=llamacpp for cost-free local embeddings.
 # Use URL-safe characters in POSTGRES_PASSWORD because it is placed in DATABASE_URL.
 
 docker compose up -d --build
@@ -149,9 +149,11 @@ not additional requirements for this deployment.
   returns per-status counts. `POST /api/jobs/{job_id}/retry` manually requeues
   a failed job with a fresh attempt budget.
 - The web UI (served at `/`) has **Jobs** and **Workers** tabs: queue counts,
-  a filterable job list with expandable errors and one-click retry, and a
-  live table of worker heartbeats (status, age, current job, jobs
-  succeeded/failed counters). Both tabs auto-refresh every 5 seconds.
+  a filterable job list with expandable errors, one-click retry, and a Logs
+  expander showing persisted events (claim, download, indexing milestones,
+  embedding batches, completion/failure) streamed into Postgres as the job
+  runs — and a live table of worker heartbeats (status, age, current job,
+  jobs succeeded/failed counters). Both tabs auto-refresh every 5 seconds.
 
 ### Worker health checks
 
@@ -275,11 +277,33 @@ Qdrant stores vectors while Postgres stores canonical documents, chunks, metadat
 
 To return to pgvector, set `VECTOR_STORE=pgvector`, recreate the app without the Qdrant profile, and reingest if the previous pgvector data was removed or its dimension changed.
 
+## Quantized local embeddings via llama.cpp (recommended)
+
+Set `EMBEDDING_PROVIDER=llamacpp` to run EmbeddingGemma 2 in Q4_K_M GGUF
+through the `embeddings` sidecar service (`ghcr.io/ggml-org/llama.cpp:server`,
+`--embeddings`, port 8080 internal). The sidecar downloads the ~180 MB GGUF on
+first start into the `embeddings_models` volume. The code-search image does
+not install torch/sentence-transformers in this mode, and the GGUF serves
+native 768-dimensional vectors. `LLAMACPP_API_KEY` is not required; point
+`LLAMACPP_BASE_URL` elsewhere to use your own llama.cpp/ollama embeddings
+server. Switching providers changes the vector dimension — run
+`code-search reset-embeddings --yes` once (it drops and recreates
+`chunks.embedding` as `vector(768)` and deletes every chunk/document; search
+data must be re-indexed afterwards).
+
+Task instruction prefixes follow the EmbeddingGemma 2 model card exactly:
+queries are embedded with `task: search result | query: ` and corpus chunks
+with `title: {title} | text: ` (titles default to the file path; `title: none`
+when absent). The HF in-process runner and the llama.cpp sidecar apply the
+same strings; the Voyage provider applies its own server-side prefixes. Index
+documents and query with the matching method, or retrieval quality drops.
+
 ## Local multimodal embeddings
 
-The default provider runs entirely in the application/worker containers. Text
-ingestion and vector search use the model's `Document` and `SearchQuery` prompts.
-The authenticated embedding endpoint also accepts an image or a combined
+The `local` provider runs entirely in the application/worker containers and
+requires the `[local]` extra (torch + sentence-transformers). Text ingestion
+and vector search use the model's `Document` and `SearchQuery` prompts. The
+authenticated embedding endpoint also accepts an image or a combined
 text/image input:
 
 ```bash
@@ -325,6 +349,7 @@ All `/api/*` routes except health and the public metadata catalog require `X-API
 - `GET /api/jobs` and `GET /api/jobs/{job_id}`
 - `GET /api/jobs/summary` (per-status counts)
 - `GET /api/workers` (heartbeats with active/stale status)
+- `GET /api/jobs/{job_id}/logs` (persisted stage/error events per job)
 - `POST /api/jobs/{job_id}/retry`
 - `POST /api/embeddings` with `text`, `image` (base64), or both
 - `GET /api/search?q=...&mode=hybrid&limit=10`

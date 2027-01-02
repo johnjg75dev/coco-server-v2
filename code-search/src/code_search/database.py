@@ -135,6 +135,16 @@ class Database:
             )
             """,
             "CREATE INDEX IF NOT EXISTS worker_heartbeats_seen_idx ON worker_heartbeats(last_seen_at)",
+            """
+            CREATE TABLE IF NOT EXISTS job_events (
+                id BIGSERIAL PRIMARY KEY,
+                job_id TEXT NOT NULL REFERENCES ingestion_jobs(id) ON DELETE CASCADE,
+                level TEXT NOT NULL DEFAULT 'info',
+                message TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS job_events_job_idx ON job_events(job_id, id)",
         ]
         with self.connection(register_pgvector=False) as conn:
             # app and worker can start simultaneously during the first deploy.
@@ -681,9 +691,80 @@ class Database:
             ).fetchone()
         return dict(row) if row else None
 
+    def reset_embedding_dim(self, dimension: int) -> dict[str, Any]:
+        """Retype chunks.embedding to `dimension`. Destructive and explicit.
+
+        Called only via the `reset-embeddings` CLI with an explicit --yes. The
+        vector column cannot be retyped in place, so it is dropped and recreated
+        as vector(dimension); all rows in chunks and documents are deleted
+        because 512-dim vectors cannot be reused for a 768-dim model. The HNSW
+        index is recreated for the new column.
+        """
+        dim = int(dimension)
+        if dim <= 0:
+            raise ValueError("EMBEDDING_DIM must be a positive integer")
+        with self.connection(register_pgvector=False) as conn:
+            row = conn.execute(
+                """
+                SELECT atttypmod FROM pg_attribute
+                WHERE attrelid = 'chunks'::regclass AND attname = 'embedding'
+                """,
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("chunks.embedding not found; is the schema initialized?")
+            current = int(row["atttypmod"])
+            if current == dim:
+                return {"status": "unchanged", "dimension": dim, "data_cleared": False}
+            conn.execute("ALTER TABLE chunks DROP COLUMN embedding")
+            conn.execute(f"ALTER TABLE chunks ADD COLUMN embedding vector({dim})")
+            chunks_deleted = conn.execute(
+                "DELETE FROM chunks"
+            ).rowcount
+            documents_deleted = conn.execute(
+                "DELETE FROM documents"
+            ).rowcount
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS chunks_embedding_hnsw_idx
+                ON chunks USING hnsw (embedding vector_cosine_ops)
+                """
+            )
+            return {
+                "status": "rebuilt",
+                "previous_dimension": current,
+                "dimension": dim,
+                "chunks_deleted": chunks_deleted,
+                "documents_deleted": documents_deleted,
+                "data_cleared": True,
+            }
+
     def delete_worker_heartbeat(self, worker_id: str) -> None:
         with self.connection() as conn:
             conn.execute(
                 "DELETE FROM worker_heartbeats WHERE worker_id = %s",
                 (worker_id,),
             )
+
+    def log_job_event(self, job_id: str, message: str, *, level: str = "info") -> None:
+        with self.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO job_events (job_id, level, message)
+                VALUES (%s, %s, %s)
+                """,
+                (job_id, level, str(message)[:4000]),
+            )
+
+    def list_job_events(self, job_id: str, *, limit: int = 500) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, job_id, level, message, created_at
+                FROM job_events
+                WHERE job_id = %s
+                ORDER BY id
+                LIMIT %s
+                """,
+                (job_id, max(1, min(1000, limit))),
+            ).fetchall()
+        return [dict(row) for row in rows]

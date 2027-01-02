@@ -108,3 +108,26 @@ def test_server_entrypoint_uses_normalized_root_path(monkeypatch):
     assert captured["root_path"] == "/code-search"
     assert captured["host"] == "0.0.0.0"
     assert captured["port"] == 8000
+
+
+def test_llamacpp_is_supported_with_native_768_dim(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "llamacpp")
+    monkeypatch.delenv("EMBEDDING_DIM", raising=False)
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    settings = load_settings()
+    assert settings.embedding_provider == "llamacpp"
+    assert settings.embedding_dim == 768
+    assert settings.selected_embedding_model == "google/embeddinggemma-2"
+
+
+def test_llamacpp_requires_exact_768_dimension(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "llamacpp")
+    monkeypatch.setenv("EMBEDDING_DIM", "512")
+    with pytest.raises(ValueError, match="768"):
+        load_settings()
+
+
+def test_unknown_provider_is_rejected(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "ollama")
+    with pytest.raises(ValueError, match="'local', 'voyage', or 'llamacpp'"):
+        load_settings()

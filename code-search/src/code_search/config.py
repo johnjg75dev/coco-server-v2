@@ -47,6 +47,7 @@ class Settings:
     voyage_api_key: str = ""
     voyage_base_url: str = "https://api.voyageai.com/v1"
     voyage_model: str = "voyage-3.5"
+    llamacpp_base_url: str = "http://localhost:8080/v1"
     embedding_provider: str = "local"
     embedding_model: str | None = None
     embedding_cache_dir: str = "/data/models"
@@ -102,6 +103,10 @@ class Settings:
             # actual output instead of rejecting every non-EmbeddingGemma
             # model up front.
             return self.embedding_dim > 0
+        if self.embedding_provider == "llamacpp":
+            # llama.cpp serves EmbeddingGemma 2's native 768-dim vectors in the
+            # Q4_K_M GGUF; it cannot do the MRL truncation the HF runner does.
+            return self.embedding_dim == 768
         return self.embedding_dim in {256, 512, 1024, 2048}
 
 
@@ -123,13 +128,18 @@ def load_settings() -> Settings:
     )
     provider = os.getenv("EMBEDDING_PROVIDER", "local").strip().lower()
     voyage_model = os.getenv("VOYAGE_MODEL", "voyage-3.5")
-    default_model = DEFAULT_LOCAL_MODEL if provider == "local" else voyage_model
-    embedding_model = os.getenv("EMBEDDING_MODEL") or default_model
-    default_dimension = (
-        DEFAULT_MODEL_DIMENSIONS.get(embedding_model, 512)
-        if provider == "local"
-        else 512
+    default_model = (
+        DEFAULT_LOCAL_MODEL if provider in {"local", "llamacpp"} else voyage_model
     )
+    embedding_model = os.getenv("EMBEDDING_MODEL") or default_model
+    if provider == "llamacpp":
+        default_dimension = 768
+    else:
+        default_dimension = (
+            DEFAULT_MODEL_DIMENSIONS.get(embedding_model, 512)
+            if provider == "local"
+            else 512
+        )
     settings = Settings(
         database_url=os.getenv("DATABASE_URL", ""),
         api_key=os.getenv("API_KEY", ""),
@@ -137,6 +147,7 @@ def load_settings() -> Settings:
         voyage_api_key=os.getenv("VOYAGE_API_KEY", ""),
         voyage_base_url=os.getenv("VOYAGE_BASE_URL", "https://api.voyageai.com/v1").rstrip("/"),
         voyage_model=voyage_model,
+        llamacpp_base_url=os.getenv("LLAMACPP_BASE_URL", "http://localhost:8080/v1").rstrip("/"),
         embedding_provider=provider,
         embedding_model=embedding_model,
         embedding_cache_dir=os.getenv("HF_HOME", "/data/models"),
@@ -184,8 +195,8 @@ def load_settings() -> Settings:
         arxiv_delay=max(0.0, _as_float(os.getenv("ARXIV_DELAY"), 3.0)),
         arxiv_timeout=max(5.0, _as_float(os.getenv("ARXIV_TIMEOUT"), 30)),
     )
-    if settings.embedding_provider not in {"local", "voyage"}:
-        raise ValueError("EMBEDDING_PROVIDER must be either 'local' or 'voyage'")
+    if settings.embedding_provider not in {"local", "voyage", "llamacpp"}:
+        raise ValueError("EMBEDDING_PROVIDER must be either 'local', 'voyage', or 'llamacpp'")
     if settings.vector_store not in {"pgvector", "qdrant"}:
         raise ValueError("VECTOR_STORE must be either 'pgvector' or 'qdrant'")
     if not settings.embedding_dim_supported:
@@ -193,6 +204,8 @@ def load_settings() -> Settings:
             if settings.selected_embedding_model == DEFAULT_LOCAL_MODEL:
                 raise ValueError("EMBEDDING_DIM must be one of 128, 256, 512, or 768 for local embeddings (EmbeddingGemma 2)")
             raise ValueError("EMBEDDING_DIM must be a positive integer for the selected local model")
+        if settings.embedding_provider == "llamacpp":
+            raise ValueError("EMBEDDING_DIM must be 768 for the llamacpp provider (EmbeddingGemma 2 native)")
         raise ValueError("EMBEDDING_DIM must be one of 256, 512, 1024, or 2048 for Voyage")
     if settings.embedding_device not in {"auto", "cpu", "cuda"}:
         raise ValueError("EMBEDDING_DEVICE must be auto, cpu, or cuda")
