@@ -82,6 +82,7 @@ const route: App.I18n.Schema['translation']['route'] = {
   role_edit: '编辑角色',
   auth_new: '新增授权',
   auth_edit: '编辑授权',
+  'code-search': '代码搜索',
   user_new: '新增用户',
   user_edit: '编辑用户',
   connector_new: '新增连接器',

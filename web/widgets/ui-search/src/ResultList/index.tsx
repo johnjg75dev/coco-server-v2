@@ -17,4 +17,9 @@ export const LIST_TYPES = [
     component: ImageList,
     showAIOverview: false,
   },
+  {
+    type: "code",
+    component: NormalList,
+    showAIOverview: false,
+  },
 ];

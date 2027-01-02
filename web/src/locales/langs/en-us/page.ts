@@ -1009,6 +1009,105 @@ const page: App.I18n.Schema['translation']['page'] = {
       confirm: `Are you sure you want to delete user "{{name}}" ?`
     }
   },
+  code_search: {
+    tabs: {
+      search: 'Search',
+      ingestion: 'Ingestion',
+      jobs: 'Jobs',
+      workers: 'Workers'
+    },
+    search: {
+      title: 'Semantic code search',
+      placeholder: 'Search code, symbols, files, or documentation',
+      submit: 'Search',
+      modeHybrid: 'Hybrid',
+      modeVector: 'Semantic vector',
+      modeKeyword: 'Keyword',
+      allSources: 'All sources',
+      resultCount: '{{count}} result(s)',
+      openSource: 'Open original',
+      empty: 'No results',
+      error: 'Search failed'
+    },
+    sources: {
+      label: 'Indexed sources',
+      refresh: 'Refresh sources',
+      deleteConfirm: 'Delete source "{{name}}" and all of its indexed chunks?',
+      deleteFailed: 'Failed to delete source'
+    },
+    ingest: {
+      start: 'Start ingestion',
+      submitted: 'Ingestion job {{jobId}} queued. Track it under the Jobs tab.',
+      submitFailed: 'Failed to submit ingestion job',
+      github: {
+        title: 'Ingest a GitHub repository',
+        desc: 'Uses a shallow tarball, not a persistent clone. Set GITHUB_TOKEN on the code-search worker for private repositories.',
+        repo: 'Repository',
+        repoRequired: 'Please input the repository (owner/name)',
+        ref: 'Branch, tag, or commit'
+      },
+      site: {
+        title: 'Ingest a public website',
+        desc: 'Same-host crawling with robots.txt and bounded pages.',
+        url: 'Starting URL',
+        urlRequired: 'Please input the starting URL',
+        urlInvalid: 'Please input a valid URL',
+        maxPages: 'Maximum pages'
+      },
+      aosp: {
+        title: 'Ingest AOSP projects',
+        desc: 'Partial clone, one project at a time. Full-manifest sync is disabled unless explicitly enabled.',
+        branch: 'Manifest branch or tag',
+        manifestUrl: 'Manifest URL',
+        projects: 'Projects (comma-separated)',
+        allowFull: 'Allow full manifest sync (not recommended)'
+      },
+      arxiv: {
+        title: 'Ingest arXiv papers',
+        desc: 'Full PDF text is indexed when available; otherwise the abstract is used.',
+        mode: 'Input type',
+        modeIds: 'Paper IDs / URLs',
+        modeQuery: 'Keyword or arXiv query',
+        input: 'arXiv input',
+        inputRequired: 'Please provide paper IDs or a query',
+        maxResults: 'Maximum query results',
+        includePdf: 'Include full PDF text (abstract fallback)'
+      }
+    },
+    jobs: {
+      all: 'All',
+      logs: 'Logs',
+      error: 'Error',
+      retry: 'Retry',
+      requeued: 'Job requeued',
+      retryFailed: 'Failed to requeue job',
+      logsTitle: 'Job logs — {{jobId}}',
+      errorTitle: 'Job error — {{jobId}}',
+      noLogs: 'No log entries',
+      columns: {
+        kind: 'Kind',
+        status: 'Status',
+        id: 'Job ID',
+        attempts: 'Attempts',
+        stats: 'Stats',
+        createdAt: 'Queued At'
+      }
+    },
+    workers: {
+      hint: 'Workers heartbeat into Postgres; a worker is stale when its heartbeat is older than the threshold.',
+      staleThreshold: 'A worker is stale when its heartbeat is older than {{seconds}}s.',
+      columns: {
+        worker: 'Worker',
+        host: 'Host',
+        status: 'Status',
+        heartbeat: 'Heartbeat',
+        currentJob: 'Current job',
+        succeeded: 'Done',
+        failed: 'Failed',
+        startedAt: 'Started'
+      }
+    }
+  },
   preview: {
     title: 'Document Preview',
     labels: {

@@ -44,6 +44,7 @@ declare module "@elegant-router/types" {
     "auth": "/auth";
     "auth_edit": "edit/:id";
     "auth_new": "new";
+    "code-search": "/code-search";
     "connector": "/connector";
     "connector_edit": "edit/:id";
     "connector_new": "new";
@@ -132,6 +133,7 @@ declare module "@elegant-router/types" {
     | "ai-assistant"
     | "api-token"
     | "auth"
+    | "code-search"
     | "connector"
     | "data-source"
     | "guide"
@@ -175,6 +177,7 @@ declare module "@elegant-router/types" {
     | "api-token_list"
     | "auth_edit"
     | "auth_new"
+    | "code-search"
     | "connector_edit"
     | "connector_new"
     | "data-source_detail"

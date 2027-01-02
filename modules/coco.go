@@ -10,6 +10,7 @@ import (
 	_ "infini.sh/coco/modules/assistant"
 	assistantservice "infini.sh/coco/modules/assistant/service"
 	_ "infini.sh/coco/modules/attachment"
+	_ "infini.sh/coco/modules/codesearch"
 	"infini.sh/coco/modules/common"
 	_ "infini.sh/coco/modules/connector"
 	_ "infini.sh/coco/modules/datasource"

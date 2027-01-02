@@ -27,6 +27,10 @@ export function Categories(props: CategoriesProps) {
         key: 'image',
         label: t('labels.image'),
       },
+      {
+        key: 'code',
+        label: t('labels.code'),
+      },
       // {
       //   key: 'video',
       //   label: '视频',

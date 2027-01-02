@@ -151,6 +151,18 @@ export const generatedRoutes: GeneratedRoute[] = [
     ]
   },
   {
+    name: 'code-search',
+    path: '/code-search',
+    component: 'layout.base$view.code-search',
+    meta: {
+      i18nKey: 'route.code-search',
+      title: 'code-search',
+      localIcon: 'code',
+      order: 3,
+      permissions: ['coco#code_search/search']
+    }
+  },
+  {
     name: 'connector',
     path: '/connector',
     component: 'layout.base',
