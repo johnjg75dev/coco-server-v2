@@ -25,6 +25,20 @@ export function recordToListItem(
     <AuthImage src={typeIconUrl} alt="" className="h-5 w-5 rounded-sm object-contain" />
   ) : undefined;
 
+  const codeMeta: string[] = [];
+  const isCodeRecord = record.metadata?.content_category === "code" || fileType === "code";
+  if (isCodeRecord) {
+    const language = record.metadata?.language ?? record.lang;
+    if (typeof language === "string" && language) codeMeta.push(language);
+    const symbol = (record as { symbol?: unknown }).symbol;
+    if (typeof symbol === "string" && symbol) codeMeta.push(symbol);
+    const startLine = (record as { start_line?: unknown }).start_line;
+    const endLine = (record as { end_line?: unknown }).end_line;
+    if (startLine != null || endLine != null) {
+      codeMeta.push(`L${startLine ?? "?"}-L${endLine ?? "?"}`);
+    }
+  }
+
   return {
     type: "result",
     id: `${record.source?.id ?? record.url ?? record.title}-${index}`,
@@ -35,6 +49,7 @@ export function recordToListItem(
     fileType,
     typeIcon,
     breadcrumbs: breadcrumbs.length ? breadcrumbs : undefined,
+    meta: codeMeta.length ? codeMeta : undefined,
     author,
     date,
     onClick,

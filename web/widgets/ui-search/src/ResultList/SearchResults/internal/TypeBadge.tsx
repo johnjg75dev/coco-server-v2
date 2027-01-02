@@ -1,5 +1,6 @@
 import clsx from "clsx";
 import {
+  FileCode,
   FileText,
   FileSpreadsheet,
   File,
@@ -16,6 +17,8 @@ function getFileTypeBgClassName(fileType: SearchResultFileType) {
       return "bg-[#027FFE] text-white";
     case "pdf":
       return "bg-[#E02E2E] text-white";
+    case "code":
+      return "bg-[#0F9D58] text-white";
     default:
       return "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200";
   }
@@ -27,6 +30,8 @@ function getFileTypeIcon(fileType: SearchResultFileType) {
       return <FileSpreadsheet className="h-5 w-5" />;
     case "ppt":
       return <Presentation className="h-5 w-5" />;
+    case "code":
+      return <FileCode className="h-5 w-5" />;
     case "pdf":
     case "doc":
     case "word":

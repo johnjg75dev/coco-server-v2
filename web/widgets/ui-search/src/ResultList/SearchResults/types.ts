@@ -8,6 +8,7 @@ export type SearchResultFileType =
   | "link"
   | "word"
   | "text"
+  | "code"
   | "unknown";
 
 export type SearchResultsAction = {
