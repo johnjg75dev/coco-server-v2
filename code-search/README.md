@@ -155,6 +155,20 @@ not additional requirements for this deployment.
   runs — and a live table of worker heartbeats (status, age, current job,
   jobs succeeded/failed counters). Both tabs auto-refresh every 5 seconds.
 
+### Browser login and settings
+
+The UI at `/` uses a browser session instead of an API key. On the very first
+visit — while the users table is empty — the page offers one-time setup to
+create the admin account (username plus a password of at least 8 characters);
+after that it is a normal login screen. Sessions are 7-day httpOnly
+SameSite=Lax cookies; session tokens are stored hashed in Postgres; logout
+and expiry are enforced server-side. `X-API-Key`/`Authorization: Bearer`
+remain supported for scripts and the CLI as a service identity (no per-user
+settings). The ⚙ button saves per-user preferences — default search mode,
+results limit, and Jobs/Workers auto-refresh and interval — in Postgres, so
+they follow you across devices. The UI sends `X-Requested-With: fetch` on
+cookie-authenticated writes; the API key path does not require it.
+
 ### Worker health checks
 
 The worker never serves HTTP, so liveness is tracked through Postgres
@@ -334,9 +348,14 @@ the persistent model cache.
 
 ## HTTP API
 
-All `/api/*` routes except health and the public metadata catalog require `X-API-Key: <API_KEY>` or `Authorization: Bearer <API_KEY>`. The OpenAI-compatible `/v1/embeddings` route also requires that key. In the unified VPS deployment, prefix these routes with `/code-search` (for example, `/code-search/api/search` and `/code-search/health`) when `CODE_SEARCH_ROOT_PATH=/code-search`; standalone deployments use the paths below directly.
+All `/api/*` routes except health and the public metadata catalog require `X-API-Key: <API_KEY>`, `Authorization: Bearer <API_KEY>`, or a valid session cookie from `POST /api/auth/login`. The OpenAI-compatible `/v1/embeddings` route also accepts those credentials. In the unified VPS deployment, prefix these routes with `/code-search` (for example, `/code-search/api/search` and `/code-search/health`) when `CODE_SEARCH_ROOT_PATH=/code-search`; standalone deployments use the paths below directly.
 
 - `GET /health`
+- `GET /api/auth/status` (whether first-time setup is required)
+- `POST /api/auth/setup` (one-time admin account creation; 403 once done)
+- `POST /api/auth/login` (sets the session cookie) and `POST /api/auth/logout`
+- `GET /api/auth/me` (current identity; works with session cookie or API key)
+- `GET /api/settings`, `PUT /api/settings` (per-user saved preferences)
 - `GET /api/config`
 - `GET /api/embedding-models` (public metadata; optional bounded `limit` and `online` refresh)
 - `POST /v1/embeddings` (OpenAI-compatible local text embeddings with `model`, `input`, and optional `dimensions`)

@@ -145,6 +145,24 @@ class Database:
             )
             """,
             "CREATE INDEX IF NOT EXISTS job_events_job_idx ON job_events(job_id, id)",
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id BIGSERIAL PRIMARY KEY,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                settings JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                expires_at TIMESTAMPTZ NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS sessions_expiry_idx ON sessions(expires_at)",
         ]
         with self.connection(register_pgvector=False) as conn:
             # app and worker can start simultaneously during the first deploy.
@@ -690,6 +708,88 @@ class Database:
                 (hostname,),
             ).fetchone()
         return dict(row) if row else None
+
+    def count_users(self) -> int:
+        with self.connection() as conn:
+            row = conn.execute("SELECT count(*) AS count FROM users").fetchone()
+        return int(row["count"])
+
+    def create_user(self, username: str, password_hash: str) -> dict[str, Any]:
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO users (username, password_hash)
+                VALUES (%s, %s)
+                RETURNING id, username, settings, created_at
+                """,
+                (username, password_hash),
+            ).fetchone()
+        return dict(row)
+
+    def get_user_by_username(self, username: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE username = %s", (username,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def create_session(self, user_id: int, *, ttl_seconds: int) -> tuple[str, Any]:
+        from .auth import SESSION_TTL_SECONDS, SESSION_COOKIE, hash_session_token, new_session_token
+
+        token = new_session_token()
+        ttl = ttl_seconds or SESSION_TTL_SECONDS
+        with self.connection() as conn:
+            conn.execute(
+                "DELETE FROM sessions WHERE expires_at <= now()"
+            )
+            row = conn.execute(
+                """
+                INSERT INTO sessions (token_hash, user_id, expires_at)
+                VALUES (%s, %s, now() + (%s * interval '1 second'))
+                RETURNING expires_at
+                """,
+                (hash_session_token(token), user_id, ttl),
+            ).fetchone()
+        return token, row["expires_at"]
+
+    def get_session_user(self, token: str) -> dict[str, Any] | None:
+        from .auth import hash_session_token
+
+        token_hash = hash_session_token(token)
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT u.id, u.username, u.settings, u.created_at
+                FROM sessions s
+                JOIN users u ON u.id = s.user_id
+                WHERE s.token_hash = %s AND s.expires_at > now()
+                """,
+                (token_hash,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_session(self, token: str) -> None:
+        from .auth import hash_session_token
+
+        with self.connection() as conn:
+            conn.execute(
+                "DELETE FROM sessions WHERE token_hash = %s",
+                (hash_session_token(token),),
+            )
+
+    def get_user_settings(self, user_id: int) -> dict[str, Any]:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT settings FROM users WHERE id = %s", (user_id,)
+            ).fetchone()
+        return dict(row["settings"]) if row and row["settings"] else {}
+
+    def set_user_settings(self, user_id: int, settings: dict[str, Any]) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                "UPDATE users SET settings = %s WHERE id = %s",
+                (Jsonb(settings), user_id),
+            )
 
     def reset_embedding_dim(self, dimension: int) -> dict[str, Any]:
         """Retype chunks.embedding to `dimension`. Destructive and explicit.

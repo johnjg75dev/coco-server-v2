@@ -11,10 +11,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
+from .auth import SESSION_COOKIE, SESSION_TTL_SECONDS, hash_password, verify_password
 from .config import DEFAULT_LOCAL_MODEL, Settings, load_settings
 from .database import Database
 from .embeddings import EmbeddingError, LocalEmbeddingGemma2, LocalSentenceTransformer
@@ -124,19 +125,37 @@ class JobRunner:
         return None
 
 
-def authorize(request: Request) -> None:
-    expected = request.app.state.settings.api_key
-    if not expected:
-        raise HTTPException(
-            status_code=503,
-            detail="API_KEY is not configured; protected routes are disabled",
-        )
+def _api_key_ok(request: Request) -> bool:
+    settings = request.app.state.settings
     supplied = request.headers.get("X-API-Key", "")
     authorization = request.headers.get("Authorization", "")
     if not supplied and authorization.startswith("Bearer "):
         supplied = authorization[7:]
-    if not supplied or not hmac.compare_digest(supplied, expected):
-        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    expected = settings.api_key
+    return bool(expected and supplied and hmac.compare_digest(supplied, expected))
+
+
+def _session_user(request: Request):
+    settings = request.app.state.settings
+    token = request.cookies.get(SESSION_COOKIE, "")
+    if not token:
+        return None
+    try:
+        return _database(settings).get_session_user(token)
+    except Exception:
+        # A broken database must not turn every route into a 500.
+        return None
+
+
+def authorize(request: Request) -> None:
+    if _api_key_ok(request):
+        request.state.user = None
+        return
+    user = _session_user(request)
+    if user is not None:
+        request.state.user = user
+        return
+    raise HTTPException(status_code=401, detail="Invalid or missing credentials")
 
 
 def _status_url(request: Request, job_id: str) -> str:
@@ -216,6 +235,20 @@ app = FastAPI(
 )
 
 
+class SetupRequest(BaseModel):
+    username: str = Field(min_length=2, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
+    password: str = Field(min_length=8, max_length=256)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class SettingsPayload(BaseModel):
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+
 @app.get("/health")
 def health(request: Request):
     try:
@@ -235,6 +268,129 @@ def health(request: Request):
         "embedding_provider": settings.embedding_provider,
         "embedding_model": settings.selected_embedding_model,
     }
+
+
+# --- Browser session auth (one-time setup, login, logout, me) ---
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request):
+    try:
+        setup_required = _database(request.app.state.settings).count_users() == 0
+    except Exception:
+        setup_required = False
+    return {"setup_required": setup_required}
+
+
+@app.post("/api/auth/setup")
+def auth_setup(request: Request, body: SetupRequest):
+    db = _database(request.app.state.settings)
+    if db.count_users() > 0:
+        raise HTTPException(status_code=403, detail="Setup is already complete")
+    user = db.create_user(body.username.strip(), hash_password(body.password))
+    return {"username": user["username"]}
+
+
+@app.post("/api/auth/login")
+def auth_login(request: Request, body: LoginRequest, response: Response):
+    db = _database(request.app.state.settings)
+    user = db.get_user_by_username(body.username.strip())
+    if not user or not verify_password(body.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    token, _ = db.create_session(user["id"], ttl_seconds=SESSION_TTL_SECONDS)
+    secure = request.headers.get("x-forwarded-proto", "").lower() == "https"
+    response.set_cookie(
+        SESSION_COOKIE,
+        token,
+        httponly=True,
+        samesite="lax",
+        secure=secure,
+        max_age=SESSION_TTL_SECONDS,
+        path="/",
+    )
+    return {"username": user["username"]}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request, response: Response):
+    token = request.cookies.get(SESSION_COOKIE, "")
+    if token:
+        try:
+            _database(request.app.state.settings).delete_session(token)
+        except Exception:
+            pass
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return {"status": "logged-out"}
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request):
+    settings = request.app.state.settings
+    try:
+        setup = _database(settings).count_users() == 0
+    except Exception:
+        setup = False
+    user = _session_user(request)
+    if user:
+        return {"authenticated": True, "username": user["username"], "setup_required": setup}
+    if _api_key_ok(request):
+        return {"authenticated": True, "username": "api-key", "setup_required": setup}
+    return {"authenticated": False, "username": None, "setup_required": setup}
+
+
+_ALLOWED_SETTINGS = {
+    "search_mode": ("str", {"hybrid", "vector", "keyword"}),
+    "search_limit": ("int", range(1, 101)),
+    "jobs_auto_refresh": ("bool", None),
+    "jobs_refresh_seconds": ("int", range(3, 121)),
+}
+
+
+def _validate_settings(raw: object) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=422, detail="settings must be an object")
+    out: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key not in _ALLOWED_SETTINGS:
+            continue  # unknown keys are ignored rather than stored
+        kind, allowed = _ALLOWED_SETTINGS[key]
+        if kind == "str":
+            if value in allowed:
+                out[key] = value
+        elif kind == "int":
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, (int, float)) and int(value) in allowed:
+                out[key] = int(value)
+        elif kind == "bool":
+            if isinstance(value, bool):
+                out[key] = value
+    return out
+
+
+@app.get("/api/settings", dependencies=[Depends(authorize)])
+def get_settings_endpoint(request: Request):
+    user = getattr(request.state, "user", None)
+    if user is None:
+        # API-key callers are a service identity with no per-user settings.
+        return {"settings": {}, "customizable": False}
+    return {
+        "settings": _database(request.app.state.settings).get_user_settings(user["id"]),
+        "customizable": True,
+    }
+
+
+@app.put("/api/settings", dependencies=[Depends(authorize)])
+def put_settings(request: Request, body: SettingsPayload):
+    user = getattr(request.state, "user", None)
+    if user is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Settings are stored per user account; API-key callers have none",
+        )
+    settings_dict = _validate_settings(body.settings)
+    _database(request.app.state.settings).set_user_settings(user["id"], settings_dict)
+    return {"settings": settings_dict}
 
 
 @app.get("/", include_in_schema=False)

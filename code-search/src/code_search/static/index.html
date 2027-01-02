@@ -63,16 +63,19 @@
     .logtime { color:var(--muted); margin-right:6px; }
     .level { font-weight:700; margin-right:6px; }
     .level-error { color:#fca5a5; } .level-warn { color:#fde68a; } .level-info { color:#93c5fd; } .level-debug { color:#9aa9bc; }
+    .login-overlay { position:fixed; inset:0; background:rgba(4,8,14,.75); display:flex; align-items:center; justify-content:center; z-index:40; padding:24px; }
+    .login-card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:26px; width:100%; max-width:400px; }
+    .login-card h1 { font-size:19px; margin:0 0 4px; } .login-card .hint { margin:0 0 16px; }
+    .settings-overlay { position:fixed; inset:0; background:rgba(4,8,14,.55); display:flex; justify-content:flex-end; z-index:40; }
+    .settings-panel { background:var(--panel); border-left:1px solid var(--line); height:100%; width:340px; max-width:100%; padding:22px; overflow:auto; }
+    .settings-panel h2 { margin-top:0; font-size:17px; }
+    .settings-panel label { margin-bottom:10px; }
+    .user-badge { color:var(--muted); font-size:13px; }
   </style>
 </head>
 <body>
-<header><div class="brand">Coco <span>Code Search</span></div><div id="store">connecting…</div></header>
+<header><div class="brand">Coco <span>Code Search</span></div><div style="display:flex;gap:10px;align-items:center"><div id="store">connecting…</div><div id="userBar" style="display:none;gap:10px;align-items:center"><span id="userName" class="user-badge"></span><button id="gearBtn" class="secondary" type="button" title="Settings" style="padding:8px 11px">⚙</button><button id="logoutBtn" class="secondary" type="button">Logout</button></div></div></header>
 <main>
-  <section class="panel auth">
-    <div style="flex:1;min-width:260px"><label for="apiKey">API key (required for protected routes)</label><input id="apiKey" type="password" autocomplete="off" placeholder="Paste the API_KEY from .env"></div>
-    <button id="saveKey" class="secondary" type="button">Save for this tab</button>
-    <div id="authStatus" class="status"></div>
-  </section>
   <nav>
     <button class="active" data-tab="search">Semantic search</button>
     <button data-tab="github">GitHub</button>
@@ -130,16 +133,42 @@
     <div id="workersList"></div>
   </div></section>
 </main>
+<div id="loginOverlay" class="login-overlay" style="display:none">
+  <form id="loginForm" class="login-card">
+    <h1 id="loginTitle">Sign in</h1>
+    <p id="loginHint" class="hint">One account, saved on this device — no API key needed.</p>
+    <label for="loginUser">Username</label>
+    <input id="loginUser" autocomplete="username" required>
+    <label for="loginPass" style="margin-top:10px">Password</label>
+    <input id="loginPass" type="password" autocomplete="current-password" required>
+    <div class="actions"><button id="loginBtn" type="submit">Sign in</button></div>
+    <div id="loginStatus" class="status"></div>
+    <p class="hint" style="margin-top:14px;font-size:12px">Scripted access (curl, CLI, CI) can still use the <code>X-API-Key</code> header with the service's API_KEY.</p>
+  </form>
+</div>
+<div id="settingsOverlay" class="settings-overlay" style="display:none">
+  <div class="settings-panel">
+    <h2>Settings</h2>
+    <p class="hint">Saved to your account on the server, so they follow you across browsers and devices.</p>
+    <label for="setMode">Default search mode</label>
+    <select id="setMode"><option value="hybrid">Hybrid</option><option value="vector">Semantic vector</option><option value="keyword">Keyword</option></select>
+    <label for="setLimit">Default results limit</label>
+    <input id="setLimit" type="number" min="1" max="100">
+    <label style="display:flex;gap:8px;align-items:center;color:var(--text)"><input id="setAutoRefresh" type="checkbox" style="width:auto"> Auto-refresh the Jobs tab</label>
+    <label for="setRefreshSeconds">Refresh interval (seconds)</label>
+    <input id="setRefreshSeconds" type="number" min="3" max="120">
+    <div class="actions"><button id="saveSettingsBtn" type="button">Save settings</button><button id="closeSettingsBtn" class="secondary" type="button">Close</button></div>
+    <div id="settingsStatus" class="status"></div>
+  </div>
+</div>
 <script>
   // API paths are relative (no leading slash) so the UI works both at the
   // domain root and under a reverse-proxy sub-path such as /code-search.
+  // Browser sessions are cookie-based (httpOnly, SameSite=Lax); the X-API-Key
+  // header remains supported for scripts but is never entered in the UI.
   const $ = (id) => document.getElementById(id);
-  const apiKey = () => $('apiKey').value.trim() || sessionStorage.getItem('coco-api-key') || '';
-  $('apiKey').value = sessionStorage.getItem('coco-api-key') || '';
-  $('saveKey').onclick = () => { sessionStorage.setItem('coco-api-key', apiKey()); $('authStatus').textContent = apiKey() ? 'Saved for this tab.' : 'Enter a key first.'; };
   async function api(path, options = {}) {
-    const headers = Object.assign({'Accept':'application/json'}, options.headers || {});
-    if (apiKey()) headers['X-API-Key'] = apiKey();
+    const headers = Object.assign({'Accept':'application/json','X-Requested-With':'fetch'}, options.headers || {});
     const response = await fetch(path, Object.assign({}, options, {headers}));
     if (!response.ok) { let detail = await response.text(); try { detail = JSON.parse(detail).detail || detail; } catch (_) {} throw new Error(detail || response.statusText); }
     if (response.status === 204) return null;
@@ -245,13 +274,94 @@
     } catch (e) { $('workersList').replaceChildren(); status('workersStatus', e.message, 'error'); }
   }
   $('refreshWorkers').onclick = loadWorkers;
-  setInterval(() => {
-    if (!apiKey() || document.hidden) return;
-    const active = document.querySelector('.tab.active');
-    if (active && active.id === 'tab-jobs') loadJobs();
-    else if (active && active.id === 'tab-workers') loadWorkers();
-  }, 5000);
-  loadConfig(); loadSources();
+  let currentSettings = { search_mode: 'hybrid', search_limit: 10, jobs_auto_refresh: true, jobs_refresh_seconds: 5 };
+  function applySettings() {
+    $('mode').value = currentSettings.search_mode || 'hybrid';
+    $('limit').value = currentSettings.search_limit ?? 10;
+    $('setMode').value = currentSettings.search_mode || 'hybrid';
+    $('setLimit').value = currentSettings.search_limit ?? 10;
+    $('setAutoRefresh').checked = currentSettings.jobs_auto_refresh !== false;
+    $('setRefreshSeconds').value = currentSettings.jobs_refresh_seconds ?? 5;
+    scheduleJobsRefresh();
+  }
+  async function boot() {
+    let me = { authenticated: false, setup_required: false };
+    try { me = await fetch('api/auth/me', { headers: { 'Accept': 'application/json' } }).then(r => r.json()); } catch (e) { /* treat as logged out */ }
+    const authed = !!me.authenticated;
+    $('loginOverlay').style.display = authed ? 'none' : 'flex';
+    $('userBar').style.display = authed ? 'flex' : 'none';
+    if (!authed) {
+      const setup = !!me.setup_required;
+      $('loginTitle').textContent = setup ? 'Create your admin account' : 'Sign in';
+      $('loginHint').textContent = setup ? 'First-time setup: choose the username and password for this server.' : 'One account, saved on this device — no API key needed.';
+      $('loginBtn').textContent = setup ? 'Create account' : 'Sign in';
+      $('loginPass').autocomplete = setup ? 'new-password' : 'current-password';
+      return;
+    }
+    $('userName').textContent = me.username || '';
+    try {
+      const data = await api('api/settings');
+      currentSettings = Object.assign(currentSettings, data.settings || {});
+    } catch (e) { /* defaults are fine */ }
+    applySettings();
+    loadConfig(); loadSources();
+  }
+  $('loginForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const setup = $('loginBtn').textContent === 'Create account';
+    const body = { username: $('loginUser').value.trim(), password: $('loginPass').value };
+    try {
+      const response = await fetch(setup ? 'api/auth/setup' : 'api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) { let detail = await response.text(); try { detail = JSON.parse(detail).detail || detail; } catch (_) {} throw new Error(detail || response.statusText); }
+      $('loginStatus').textContent = '';
+      $('loginPass').value = '';
+      boot();
+    } catch (e) {
+      $('loginStatus').className = 'status error';
+      $('loginStatus').textContent = e.message;
+    }
+  });
+  $('logoutBtn').onclick = async () => {
+    try { await api('api/auth/logout', { method: 'POST' }); } catch (e) { /* clearing local state below anyway */ }
+    boot();
+  };
+  $('gearBtn').onclick = () => { $('settingsOverlay').style.display = 'flex'; $('settingsStatus').textContent = ''; };
+  $('closeSettingsBtn').onclick = () => { $('settingsOverlay').style.display = 'none'; };
+  $('settingsOverlay').addEventListener('click', (event) => { if (event.target === $('settingsOverlay')) $('settingsOverlay').style.display = 'none'; });
+  $('saveSettingsBtn').onclick = async () => {
+    const payload = { settings: {
+      search_mode: $('setMode').value,
+      search_limit: Number($('setLimit').value) || 10,
+      jobs_auto_refresh: $('setAutoRefresh').checked,
+      jobs_refresh_seconds: Number($('setRefreshSeconds').value) || 5,
+    } };
+    try {
+      const data = await api('api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      currentSettings = Object.assign(currentSettings, data.settings || {});
+      applySettings();
+      $('settingsStatus').className = 'status ok';
+      $('settingsStatus').textContent = 'Saved.';
+    } catch (e) {
+      $('settingsStatus').className = 'status error';
+      $('settingsStatus').textContent = e.message;
+    }
+  };
+  let jobsTimer = null;
+  function scheduleJobsRefresh() {
+    if (jobsTimer) clearInterval(jobsTimer);
+    const seconds = Math.max(3, Number(currentSettings.jobs_refresh_seconds) || 5);
+    jobsTimer = setInterval(() => {
+      if (document.hidden || currentSettings.jobs_auto_refresh === false) return;
+      const active = document.querySelector('.tab.active');
+      if (active && active.id === 'tab-jobs') loadJobs();
+      else if (active && active.id === 'tab-workers') loadWorkers();
+    }, seconds * 1000);
+  }
+  boot();
 </script>
 </body>
 </html>
